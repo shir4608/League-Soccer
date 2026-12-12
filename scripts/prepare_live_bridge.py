@@ -18,7 +18,7 @@ body=interface.split("class Renderer3D : public Thread {",1)[1].split("protected
 methods=re.findall(r"(?:virtual\s+)?([\w:&]+)\s+(\w+|operator\(\))\s*\((.*?)\)\s*=\s*0\s*;",body,re.S)
 assert len(methods)>45, len(methods)
 special={
- "CreateContext":"w_=width; h_=height; b_=bpp; return true;",
+ "CreateContext":"w_=width; h_=height; b_=bpp; printf(\"[live init] virtual context ready %dx%d\\n\",w_,h_); fflush(stdout); return true;",
  "CreateView":"""View v{}; v.target=e_ViewRenderTarget_Context;
     v.x=int(x_percent*w_*0.01f); v.y=int(y_percent*h_*0.01f);
     v.width=std::max(1,int(width_percent*w_*0.01f)); v.height=std::max(1,int(height_percent*h_*0.01f));
@@ -32,19 +32,29 @@ special={
  "CreatePerspectiveMatrix":"Matrix4 m; m.ConstructProjection(fov_,aspectRatio,nearCap==-1?30.f:nearCap,farCap==-1?270.f:farCap); return m;",
  "CreateOrthoMatrix":"Matrix4 m; m.ConstructOrtho(left,right,bottom,top,nearCap==-1?30.f:nearCap,farCap==-1?270.f:farCap); return m;",
  "SetFOV":"fov_=angle;",
- "operator()":"""IMG_Init(IMG_INIT_JPG | IMG_INIT_PNG);
+ "operator()":"""printf("[live init] renderer thread entered\\n"); fflush(stdout);
+    // Keep SDL's platform initialization, but never create a GL context.
+    const int video = SDL_Init(SDL_INIT_VIDEO);
+    printf("[live init] SDL video init=%d (%s)\\n",video,SDL_GetError()); fflush(stdout);
+    const int images = IMG_Init(IMG_INIT_JPG | IMG_INIT_PNG);
+    printf("[live init] IMG init=%d\\n",images); fflush(stdout);
     SetState(e_ThreadState_Idle);
+    bool first=true;
     while (true) {
-      auto message=messageQueue.WaitForMessage();
+      bool available=false;
+      auto message=messageQueue.WaitForMessage(available,10);
+      if (!available) continue;
+      if (first) { printf("[live init] first renderer command %s\\n",message->GetName().c_str()); fflush(stdout); first=false; }
       SetState(e_ThreadState_Busy);
-      bool keep=message->Handle(this);
+      bool keep=message->Handle(static_cast<Renderer3D*>(this));
       message.reset();
       SetState(e_ThreadState_Idle);
       if (!keep) break;
     }
-    IMG_Quit();"""
+    IMG_Quit();
+    if (video==0) SDL_QuitSubSystem(SDL_INIT_VIDEO);"""
 }
-out=['#pragma once','#include "interface_renderer3d.hpp"','#include <SDL2/SDL_image.h>','#include <algorithm>','namespace blunted {','class BridgeNullRenderer final : public Renderer3D {',' public:']
+out=['#pragma once','#include "interface_renderer3d.hpp"','#include <SDL2/SDL_image.h>','#include <algorithm>','#include <cstdio>','namespace blunted {','class BridgeNullRenderer final : public Renderer3D {',' public:']
 for ret,name,args in methods:
     # Keep the declarations' parameter names; omit defaults on overrides.
     args=re.sub(r'\s*=\s*[^,]+','',args)
@@ -56,7 +66,10 @@ for ret,name,args in methods:
 out+=[' private:','  int w_=1280,h_=720,b_=32,next_=1;','  float fov_=40;','};','} // namespace blunted']
 (rd/"bridge_null_renderer.hpp").write_text("\n".join(out)+"\n")
 edit("src/systems/graphics/graphics_system.cpp",'#include "graphics_system.hpp"','#include "graphics_system.hpp"\n#include "rendering/bridge_null_renderer.hpp"\n#include <cstdlib>')
-edit("src/systems/graphics/graphics_system.cpp",'  if (config.Get("graphics3d_renderer", "opengl") == "opengl")\n    renderer3DTask = new OpenGLRenderer3D();','  if (std::getenv("SOCCERHYPE_LIVE"))\n    renderer3DTask = new BridgeNullRenderer();\n  else if (config.Get("graphics3d_renderer", "opengl") == "opengl")\n    renderer3DTask = new OpenGLRenderer3D();')
+edit("src/systems/graphics/graphics_system.cpp",'  if (config.Get("graphics3d_renderer", "opengl") == "opengl")\n    renderer3DTask = new OpenGLRenderer3D();','  if (std::getenv("SOCCERHYPE_LIVE")) {\n    printf("[live init] selecting null renderer\\\\n"); fflush(stdout);\n    renderer3DTask = new BridgeNullRenderer();\n  } else if (config.Get("graphics3d_renderer", "opengl") == "opengl")\n    renderer3DTask = new OpenGLRenderer3D();')
+edit("src/systems/graphics/graphics_system.cpp",'#include <cstdlib>','#include <cstdlib>\n#include <cstdio>')
+edit("src/systems/graphics/graphics_system.cpp",'  renderer3DTask->Run();','  if (std::getenv("SOCCERHYPE_LIVE")) { printf("[live init] starting renderer thread\\n"); fflush(stdout); }\n  renderer3DTask->Run();')
+edit("src/systems/graphics/graphics_system.cpp",'  createContext->Wait();','  if (std::getenv("SOCCERHYPE_LIVE")) { printf("[live init] waiting for virtual context\\n"); fflush(stdout); }\n  createContext->Wait();\n  if (std::getenv("SOCCERHYPE_LIVE")) { printf("[live init] context acknowledged\\n"); fflush(stdout); }')
 # Preserve the game task's animation/geometry updates, but avoid collecting/drawing GPU views.
 edit("src/systems/graphics/graphics_task.cpp",'#include "graphics_task.hpp"','#include "graphics_task.hpp"\n#include <cstdlib>')
 for name in ("GetPhase","ProcessPhase"):
