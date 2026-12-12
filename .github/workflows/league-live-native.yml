@@ -90,65 +90,11 @@ jobs:
           grep -q AArch64 android-architecture.txt
           "$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-readelf" -d build-android/libmain.so | tee android-dependencies.txt
           "$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-nm" -D --defined-only build-android/libmain.so > android-exported-symbols.txt
-          grep -E '[[:space:]]SDL_main
+          grep -E '[[:space:]]SDL_main$' android-exported-symbols.txt
+          grep -E '[[:space:]]soccerhype_snapshot$' android-exported-symbols.txt
       - uses: actions/upload-artifact@v4
         with:
           name: league-live-native-arm64
-          path: |
-            build-android/libmain.so
-            android-architecture.txt
-            android-dependencies.txt
-            android-exported-symbols.txt
-          if-no-files-found: error
-      - name: Upload build diagnostics even on failure
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: android-build-diagnostics
-          path: |
-            android-build.log
-            build-android/CMakeCache.txt
-            build-android/compile_commands.json
-            build-android/CMakeFiles/CMakeConfigureLog.yaml
-          if-no-files-found: warn
-      - name: Save vcpkg packages even on build failure
-        if: always() && steps.vcpkg-cache.outputs.cache-hit != 'true'
-        uses: actions/cache/save@v4
-        with:
-          path: ~/.cache/vcpkg/archives
-          key: vcpkg-android-arm64-api28-ndk27-${{ hashFiles('vcpkg.json', 'scripts/prepare_android_native.py') }}
- android-exported-symbols.txt
-          grep -E '[[:space:]]soccerhype_snapshot
-      - uses: actions/upload-artifact@v4
-        with:
-          name: android-native-library-not-apk
-          path: |
-            build-android/libmain.so
-            android-architecture.txt
-            android-dependencies.txt
-            android-exported-symbols.txt
-          if-no-files-found: error
-      - name: Upload build diagnostics even on failure
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: android-build-diagnostics
-          path: |
-            android-build.log
-            build-android/CMakeCache.txt
-            build-android/compile_commands.json
-            build-android/CMakeFiles/CMakeConfigureLog.yaml
-          if-no-files-found: warn
-      - name: Save vcpkg packages even on build failure
-        if: always() && steps.vcpkg-cache.outputs.cache-hit != 'true'
-        uses: actions/cache/save@v4
-        with:
-          path: ~/.cache/vcpkg/archives
-          key: vcpkg-android-arm64-api28-ndk27-${{ hashFiles('vcpkg.json', 'scripts/prepare_android_native.py') }}
- android-exported-symbols.txt
-      - uses: actions/upload-artifact@v4
-        with:
-          name: android-native-library-not-apk
           path: |
             build-android/libmain.so
             android-architecture.txt
