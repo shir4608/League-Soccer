@@ -20,6 +20,7 @@ jobs:
           python3 scripts/prepare_android_native.py
           python3 scripts/prepare_android_render_fix.py
           python3 scripts/prepare_godot_bridge.py
+          python3 scripts/prepare_bridge_export_v2.py
       - name: Configure Android toolchain
         run: |
           set -eu
@@ -221,7 +222,7 @@ jobs:
         run: |
           set -euo pipefail
           cat > lab/AndroidManifest.xml <<'XML'
-          <manifest xmlns:android="http://schemas.android.com/apk/res/android" package="com.soccerhype.bridge" android:versionCode="4" android:versionName="0.1-recorder">
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android" package="com.soccerhype.bridge" android:versionCode="5" android:versionName="0.2-recorder">
             <uses-sdk android:minSdkVersion="28" android:targetSdkVersion="34"/>
             <uses-feature android:glEsVersion="0x00030000" android:required="true"/>
             <application android:label="Soccer Hype Bridge Recorder" android:allowBackup="false" android:extractNativeLibs="true" android:theme="@android:style/Theme.Material.NoActionBar">
@@ -458,6 +459,90 @@ jobs:
                   immersive();
                   super.onCreate(state);
                   immersive();
+                  android.widget.LinearLayout panel = new android.widget.LinearLayout(this);
+                  panel.setOrientation(android.widget.LinearLayout.HORIZONTAL);
+                  panel.setBackgroundColor(0xcc101820);
+                  android.widget.TextView progress = new android.widget.TextView(this);
+                  progress.setTextColor(0xffffffff);
+                  progress.setPadding(12,8,12,8);
+                  panel.addView(progress);
+                  android.widget.Button save = new android.widget.Button(this);
+                  save.setText("SAVE TRACE");
+                  panel.addView(save);
+                  android.widget.FrameLayout.LayoutParams params = new android.widget.FrameLayout.LayoutParams(-2,-2,android.view.Gravity.BOTTOM | android.view.Gravity.RIGHT);
+                  addContentView(panel, params);
+                  android.os.Handler handler = new android.os.Handler(android.os.Looper.getMainLooper());
+                  final File trace = new File(getFilesDir(), "soccerhype_match.jsonl");
+                  final boolean[] autoSaved = {false};
+                  final boolean[] saving = {false};
+                  Runnable export = () -> {
+                      if (saving[0] || trace.length() == 0) return;
+                      saving[0] = true;
+                      save.setEnabled(false);
+                      new Thread(() -> {
+                          String result;
+                          try {
+                              if (android.os.Build.VERSION.SDK_INT < 29) throw new java.io.IOException("Android 10+ required for direct Downloads export");
+                              android.content.ContentValues values = new android.content.ContentValues();
+                              values.put(android.provider.MediaStore.MediaColumns.DISPLAY_NAME, "soccerhype_match_" + System.currentTimeMillis() + ".jsonl");
+                              values.put(android.provider.MediaStore.MediaColumns.MIME_TYPE, "application/octet-stream");
+                              values.put(android.provider.MediaStore.MediaColumns.RELATIVE_PATH, "Download/SoccerHype");
+                              values.put(android.provider.MediaStore.MediaColumns.IS_PENDING, 1);
+                              android.net.Uri uri = getContentResolver().insert(android.provider.MediaStore.Downloads.EXTERNAL_CONTENT_URI, values);
+                              if (uri == null) throw new java.io.IOException("Cannot create Downloads file");
+                              try {
+                                  try (java.io.RandomAccessFile in = new java.io.RandomAccessFile(trace,"r");
+                                       java.io.OutputStream out = getContentResolver().openOutputStream(uri)) {
+                                      if (out == null) throw new java.io.IOException("Cannot open output");
+                                      long end = in.length();
+                                      while (end > 0) {
+                                          in.seek(end-1);
+                                          if (in.read() == 10) break;
+                                          end--;
+                                      }
+                                      if (end == 0) throw new java.io.IOException("No complete frames");
+                                      in.seek(0);
+                                      byte[] buf = new byte[65536];
+                                      long left = end;
+                                      while (left > 0) {
+                                          int n = in.read(buf,0,(int)Math.min(buf.length,left));
+                                          if (n <= 0) throw new java.io.IOException("Trace changed during export");
+                                          out.write(buf,0,n);
+                                          left -= n;
+                                      }
+                                  }
+                                  values.clear();
+                                  values.put(android.provider.MediaStore.MediaColumns.IS_PENDING,0);
+                                  getContentResolver().update(uri,values,null,null);
+                              } catch (Exception e) {
+                                  getContentResolver().delete(uri,null,null);
+                                  throw e;
+                              }
+                              result = "Saved: Downloads/SoccerHype";
+                          } catch (Exception e) { result = "Export failed: " + e.getMessage(); }
+                          final String message = result;
+                          runOnUiThread(() -> {
+                              saving[0] = false;
+                              save.setEnabled(true);
+                              android.widget.Toast.makeText(this,message,android.widget.Toast.LENGTH_LONG).show();
+                          });
+                      }, "TraceExport").start();
+                  };
+                  save.setOnClickListener(v -> export.run());
+                  handler.post(new Runnable() {
+                      long firstData = 0;
+                      @Override public void run() {
+                          if (isFinishing() || isDestroyed()) return;
+                          long bytes = trace.length();
+                          progress.setText("TRACE " + (bytes / 1024) + " KB");
+                          if (bytes > 0 && firstData == 0) firstData = android.os.SystemClock.elapsedRealtime();
+                          if (!autoSaved[0] && firstData != 0 && android.os.SystemClock.elapsedRealtime()-firstData >= 60000) {
+                              autoSaved[0] = true;
+                              export.run();
+                          }
+                          handler.postDelayed(this,1000);
+                      }
+                  });
               }
 
               private void immersive() {
@@ -493,6 +578,8 @@ jobs:
               (*env)->ReleaseStringUTFChars(env, directory, path);
               if (error) return error;
               setenv("SDL_ORIENTATIONS", "LandscapeLeft LandscapeRight", 1);
+              char traceDir[4096];
+              if (getcwd(traceDir, sizeof(traceDir))) setenv("SOCCERHYPE_TRACE_DIR", traceDir, 1);
               int fd = open("native-output.txt", O_WRONLY | O_CREAT | O_TRUNC, 0600);
               if (fd >= 0) {
                   dup2(fd, STDOUT_FILENO);
