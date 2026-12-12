@@ -1,0 +1,573 @@
+name: Godot bridge recorder build
+on:
+  push:
+    branches: [godot-bridge-lab]
+    paths:
+      - '.github/workflows/godot-bridge-recorder.yml'
+      - 'scripts/prepare_godot_bridge.py'
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+jobs:
+  native:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - name: Prepare isolated Android source
+        run: |
+          python3 scripts/prepare_android_native.py
+          python3 scripts/prepare_android_render_fix.py
+          python3 scripts/prepare_godot_bridge.py
+      - name: Configure Android toolchain
+        run: |
+          set -eu
+          sdk="$ANDROID_HOME"
+          ndk="$sdk/ndk/27.2.12479018"
+          if [ ! -f "$ndk/build/cmake/android.toolchain.cmake" ]; then
+            "$sdk/cmdline-tools/latest/bin/sdkmanager" "ndk;27.2.12479018"
+          fi
+          echo "ANDROID_NDK_HOME=$ndk" >> "$GITHUB_ENV"
+      - name: Cache compiled vcpkg packages
+        id: vcpkg-cache
+        uses: actions/cache/restore@v4
+        with:
+          path: ~/.cache/vcpkg/archives
+          key: vcpkg-android-arm64-api28-ndk27-${{ hashFiles('vcpkg.json', 'scripts/prepare_android_native.py') }}
+          restore-keys: |
+            vcpkg-android-arm64-api28-ndk27-
+      - name: Build dependencies and native game
+        run: |
+          set -eu
+          git clone --depth 1 https://github.com/microsoft/vcpkg.git "$RUNNER_TEMP/vcpkg"
+          "$RUNNER_TEMP/vcpkg/bootstrap-vcpkg.sh" -disableMetrics
+          # Match vcpkg dependencies to the engine minimum API, including libc iconv.
+          mkdir -p "$RUNNER_TEMP/android-triplets"
+          triplet="$RUNNER_TEMP/vcpkg/triplets/arm64-android.cmake"
+          if [ ! -f "$triplet" ]; then triplet="$RUNNER_TEMP/vcpkg/triplets/community/arm64-android.cmake"; fi
+          cp "$triplet" "$RUNNER_TEMP/android-triplets/arm64-android.cmake"
+          printf '\nset(VCPKG_CMAKE_SYSTEM_VERSION 28)\n' >> "$RUNNER_TEMP/android-triplets/arm64-android.cmake"
+          mkdir -p "$HOME/.cache/vcpkg/archives"
+          export VCPKG_DEFAULT_BINARY_CACHE="$HOME/.cache/vcpkg/archives"
+          # Test the native libc API before spending time building the game.
+          printf '#include <iconv.h>\nint main(void) { iconv_t c = iconv_open("UTF-8", "UTF-8"); return iconv_close(c); }\n' > "$RUNNER_TEMP/iconv-probe.c"
+          "$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android28-clang" "$RUNNER_TEMP/iconv-probe.c" -o "$RUNNER_TEMP/iconv-probe"
+          cmake -S . -B build-android -G Ninja \
+            -DCMAKE_TOOLCHAIN_FILE="$RUNNER_TEMP/vcpkg/scripts/buildsystems/vcpkg.cmake" \
+            -DVCPKG_TARGET_TRIPLET=arm64-android \
+            -DVCPKG_OVERLAY_TRIPLETS="$RUNNER_TEMP/android-triplets" \
+            -DVCPKG_CHAINLOAD_TOOLCHAIN_FILE="$ANDROID_NDK_HOME/build/cmake/android.toolchain.cmake" \
+            -DCMAKE_SYSTEM_NAME=Android \
+            -DANDROID_NDK="$ANDROID_NDK_HOME" \
+            -DANDROID_ABI=arm64-v8a -DANDROID_PLATFORM=android-28 \
+            -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=OFF
+          # CMake may store toolchain values in generated files rather than the cache.
+          # Log these for diagnosis; the produced ELF is checked strictly below.
+          grep -E 'CMAKE_(C|CXX)_COMPILER[^:]*:|ANDROID_ABI:|CMAKE_SYSTEM_NAME:' build-android/CMakeCache.txt || true
+          find build-android/CMakeFiles -maxdepth 2 -name 'CMake*Compiler.cmake' -exec grep -HE 'set\(CMAKE_(C|CXX)_COMPILER ' {} + || true
+          find build-android/CMakeFiles -maxdepth 2 -name CMakeSystem.cmake -exec grep -HE 'CMAKE_SYSTEM_NAME|CMAKE_SYSTEM_PROCESSOR' {} + || true
+          # Verify the actual configured compiler in CMake's generated metadata.
+          python3 - <<'PY'
+          import os, pathlib, re
+          root = pathlib.Path('build-android/CMakeFiles')
+          ndk = pathlib.Path(os.environ['ANDROID_NDK_HOME']).resolve()
+          for language in ('C', 'CXX'):
+              paths = list(root.glob(f'*/CMake{language}Compiler.cmake'))
+              if len(paths) != 1:
+                  raise SystemExit(f'Expected one {language} compiler metadata file, got {paths}')
+              match = re.search(r'set\(CMAKE_' + language + r'_COMPILER\s+"([^"]+)"\)', paths[0].read_text())
+              if not match or not pathlib.Path(match.group(1)).resolve().is_relative_to(ndk):
+                  raise SystemExit(f'{language} compiler is not from Android NDK: {match}')
+              print(f'{language} Android NDK compiler: {match.group(1)}')
+          PY
+          # Keep building independent targets to report all compile errors in one run.
+          set -o pipefail
+          cmake --build build-android --target gameplayfootball --parallel 2 -- -k 0 2>&1 | tee android-build.log
+      - name: Verify native library
+        run: |
+          test -f build-android/libmain.so
+          file build-android/libmain.so
+          "$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-readelf" -h build-android/libmain.so | tee android-architecture.txt
+          grep -q AArch64 android-architecture.txt
+          "$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-readelf" -d build-android/libmain.so | tee android-dependencies.txt
+          "$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-nm" -D --defined-only build-android/libmain.so > android-exported-symbols.txt
+          grep -E '[[:space:]]SDL_main$' android-exported-symbols.txt
+      - uses: actions/upload-artifact@v4
+        with:
+          name: android-native-library-not-apk
+          path: |
+            build-android/libmain.so
+            android-architecture.txt
+            android-dependencies.txt
+            android-exported-symbols.txt
+          if-no-files-found: error
+      - name: Upload build diagnostics even on failure
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: android-build-diagnostics
+          path: |
+            android-build.log
+            build-android/CMakeCache.txt
+            build-android/compile_commands.json
+            build-android/CMakeFiles/CMakeConfigureLog.yaml
+          if-no-files-found: warn
+      - name: Save vcpkg packages even on build failure
+        if: always() && steps.vcpkg-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: ~/.cache/vcpkg/archives
+          key: vcpkg-android-arm64-api28-ndk27-${{ hashFiles('vcpkg.json', 'scripts/prepare_android_native.py') }}
+  apk:
+    needs: native
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          lfs: true
+      - uses: actions/download-artifact@v4
+        with:
+          name: android-native-library-not-apk
+          path: native-artifact
+      - name: Set up packaging tools
+        run: |
+          set -euo pipefail
+          sdk="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          manager="$sdk/cmdline-tools/latest/bin/sdkmanager"
+          if [ ! -x "$manager" ]; then
+            manager="$(find "$sdk/cmdline-tools" -type f -path '*/bin/sdkmanager' -print -quit)"
+          fi
+          test -x "$manager" || { echo "Android SDK manager unavailable under $sdk"; exit 1; }
+          echo "ANDROID_HOME=$sdk" >> "$GITHUB_ENV"
+          tools="$sdk/build-tools/35.0.0"
+          if [ ! -f "$sdk/platforms/android-35/android.jar" ] || [ ! -x "$tools/aapt2" ] || [ ! -x "$tools/d8" ] || [ ! -x "$tools/apksigner" ] || [ ! -x "$tools/zipalign" ]; then
+            "$manager" --sdk_root="$sdk" "platforms;android-35" "build-tools;35.0.0"
+          fi
+          ndk="$sdk/ndk/27.2.12479018"
+          if [ ! -x "$ndk/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android28-clang" ]; then
+            "$manager" --sdk_root="$sdk" "ndk;27.2.12479018"
+          fi
+          test -f "$sdk/platforms/android-35/android.jar"
+          for tool in aapt aapt2 d8 apksigner zipalign; do
+            test -x "$tools/$tool" || { echo "Missing build tool: $tool"; exit 1; }
+          done
+          test -x "$ndk/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android28-clang"
+          for tool in java javac jar keytool readelf python3 git; do
+            command -v "$tool"
+          done
+          git clone --depth 1 --branch release-2.32.10 https://github.com/libsdl-org/SDL.git "$RUNNER_TEMP/sdl"
+          java -version
+      - name: Prepare native runtime and assets
+        run: |
+          set -euo pipefail
+          python3 scripts/prepare_android_native.py
+          python3 scripts/prepare_android_render_fix.py
+          mkdir -p lab/assets lab/lib/arm64-v8a lab/java/org/libsdl lab/java/com/soccerhype/bridge lab/classes lab/dex
+          lib="$(find native-artifact -type f -name libmain.so -print -quit)"
+          test -n "$lib"
+          cp "$lib" lab/lib/arm64-v8a/libmain.so
+          readelf -h lab/lib/arm64-v8a/libmain.so | tee lab/architecture.txt
+          grep -q AArch64 lab/architecture.txt
+          readelf -d lab/lib/arm64-v8a/libmain.so | tee lab/dependencies.txt
+          readelf --wide --dyn-syms lab/lib/arm64-v8a/libmain.so > lab/native-symbols.txt
+          grep -E '[[:space:]]SDL_main$' lab/native-symbols.txt
+          grep -E '[[:space:]]JNI_OnLoad$' lab/native-symbols.txt
+          cp -R "$RUNNER_TEMP/sdl/android-project/app/src/main/java/org/libsdl/app" lab/java/org/libsdl/
+          python3 - <<'PY'
+          from pathlib import Path
+          p = Path("lab/java/org/libsdl/app/SDLActivity.java")
+          s = p.read_text()
+          assert s.count("        setWindowStyle(false);") == 1
+          p.write_text(s.replace("        setWindowStyle(false);", "        setWindowStyle(true);"))
+          PY
+          python3 - <<'PY'
+          from pathlib import Path
+          from zipfile import ZipFile, ZIP_DEFLATED
+          root = Path('data')
+          config = '"context_x" "1280"\n"context_y" "720"\n"context_fullscreen" "true"\n"debug" "true"\n"quick_start" "false"\n"menu_smoke_test_full_match" "true"\n"menu_smoke_quit_delay_ms" "60000"\n'
+          with (root/'databases/default/database.sqlite').open('rb') as f:
+              assert f.read(16) == b'SQLite format 3\x00', 'Missing SQLite database or LFS payload'
+          assert (root/'media/objects/helpers/green.ase').stat().st_size > 100
+          for image in ('media/objects/helpers/green.png', 'media/shaders/noise.png'):
+              assert (root/image).read_bytes().startswith(b'\x89PNG\r\n\x1a\n'), image
+          assert (root/'media/fonts/alegreya/AlegreyaSansSC-ExtraBold.ttf').stat().st_size > 1000
+          for shader in (root/'media/shaders').glob('*.frag'):
+              assert '#version 300 es' in shader.read_text(), shader
+          count = 0
+          total = 0
+          with ZipFile('lab/assets/runtime.zip', 'w', ZIP_DEFLATED, compresslevel=3) as z:
+              for sub in ('databases', 'media', 'locale'):
+                  directory = root/sub
+                  assert directory.is_dir(), directory
+                  for p in sorted(directory.rglob('*')):
+                      if not p.is_file():
+                          continue
+                      if p.stat().st_size < 1024 and p.read_bytes().startswith(b'version https://git-lfs.github.com/spec/v1'):
+                          raise RuntimeError('Unresolved Git LFS pointer: ' + str(p))
+                      arc = p.relative_to(root).as_posix()
+                      z.write(p, arc)
+                      if sub == 'locale':
+                          z.write(p, 'data/' + arc)
+                      total += p.stat().st_size
+                      count += 1
+              z.writestr('football.config', config)
+              z.writestr('data/football.config', config)
+          assert count > 100, count
+          print(f'Packed {count} original runtime files, {total} uncompressed bytes')
+          PY
+      - name: Create landscape Android launcher and SDL bridge
+        run: |
+          set -euo pipefail
+          cat > lab/AndroidManifest.xml <<'XML'
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android" package="com.soccerhype.bridge" android:versionCode="4" android:versionName="0.1-recorder">
+            <uses-sdk android:minSdkVersion="28" android:targetSdkVersion="34"/>
+            <uses-feature android:glEsVersion="0x00030000" android:required="true"/>
+            <application android:label="Soccer Hype Bridge Recorder" android:allowBackup="false" android:extractNativeLibs="true" android:theme="@android:style/Theme.Material.NoActionBar">
+              <activity android:name=".LauncherActivity" android:screenOrientation="landscape" android:exported="true">
+                <intent-filter>
+                  <action android:name="android.intent.action.MAIN"/>
+                  <category android:name="android.intent.category.LAUNCHER"/>
+                </intent-filter>
+              </activity>
+              <activity android:name=".EngineActivity" android:screenOrientation="landscape" android:exported="false" android:process=":engine" android:configChanges="keyboard|keyboardHidden|orientation|screenSize|screenLayout|smallestScreenSize|uiMode|navigation|locale|layoutDirection|density" android:theme="@android:style/Theme.Material.NoActionBar.Fullscreen"/>
+            </application>
+          </manifest>
+          XML
+          cat > lab/java/com/soccerhype/bridge/LauncherActivity.java <<'JAVA'
+          package com.soccerhype.bridge;
+          import android.app.Activity;
+          import android.os.Bundle;
+          import android.content.Intent;
+          import android.content.ClipData;
+          import android.content.ClipboardManager;
+          import android.content.Context;
+          import android.content.res.AssetManager;
+          import android.view.Gravity;
+          import android.widget.*;
+          import java.io.*;
+          import java.util.zip.*;
+
+          public final class LauncherActivity extends Activity {
+              private TextView status;
+              private Button start;
+              private File runtime() { return getFilesDir(); }
+
+              @Override public void onCreate(Bundle state) {
+                  super.onCreate(state);
+                  LinearLayout root = new LinearLayout(this);
+                  root.setOrientation(LinearLayout.VERTICAL);
+                  root.setGravity(Gravity.CENTER);
+                  int pad = (int)(24 * getResources().getDisplayMetrics().density);
+                  root.setPadding(pad,pad,pad,pad);
+                  TextView title = new TextView(this);
+                  title.setText("LEAGUE-SOCCER / MATCH RECORDER");
+                  title.setTextSize(24);
+                  root.addView(title);
+                  status = new TextView(this);
+                  status.setText("Record real AI vs AI, then return here to export");
+                  status.setGravity(Gravity.CENTER);
+                  root.addView(status);
+                  start = new Button(this);
+                  start.setText("START MATCH");
+                  start.setOnClickListener(v -> prepareAndStart());
+                  root.addView(start);
+                  Button copy = new Button(this);
+                  copy.setText("COPY LAST ENGINE LOG");
+                  copy.setOnClickListener(v -> copyLog());
+                  root.addView(copy);
+                  Button save = new Button(this);
+                  save.setText("EXPORT MATCH TRACE");
+                  save.setOnClickListener(v -> exportTrace());
+                  root.addView(save);
+                  setContentView(root);
+              }
+
+              private void prepareAndStart() {
+                  start.setEnabled(false);
+                  status.setText("Preparing original game files...");
+                  new Thread(() -> {
+                      try {
+                          File dir = runtime();
+                          if (!new File(dir, ".ready-v4").isFile()
+                                  || !new File(dir, "databases/default/database.sqlite").isFile()
+                                  || !new File(dir, "media/shaders/simple.vert").isFile()
+                                  || !new File(dir, "media/objects/helpers/green.png").isFile()
+                                  || !new File(dir, "media/shaders/noise.png").isFile()
+                                  || !new File(dir, "media/fonts/alegreya/AlegreyaSansSC-ExtraBold.ttf").isFile()) {
+                              extract(dir);
+                          }
+                          configureDisplay(dir);
+                          runOnUiThread(() -> {
+                              start.setEnabled(true);
+                              status.setText("Starting original engine...");
+                              startActivity(new Intent(this, EngineActivity.class));
+                          });
+                      } catch (Throwable ex) {
+                          runOnUiThread(() -> {
+                              status.setText("Setup failed: " + ex);
+                              start.setEnabled(true);
+                          });
+                      }
+                  }, "AssetSetup").start();
+              }
+
+              private void configureDisplay(File dir) throws IOException {
+                  android.graphics.Point size = new android.graphics.Point();
+                  getWindowManager().getDefaultDisplay().getRealSize(size);
+                  int width = Math.max(size.x, size.y);
+                  int height = Math.min(size.x, size.y);
+                  String config = "\"context_x\" \"" + width + "\"\n"
+                          + "\"context_y\" \"" + height + "\"\n"
+                          + "\"context_fullscreen\" \"true\"\n"
+                          + "\"debug\" \"true\"\n"
+                          + "\"quick_start\" \"false\"\n"
+                          + "\"bridge_record\" \"true\"\n"
+                          + "\"menu_smoke_test_full_match\" \"true\"\n"
+                          + "\"menu_smoke_quit_delay_ms\" \"60000\"\n";
+                  try (Writer writer = new OutputStreamWriter(new FileOutputStream(new File(dir, "football.config")),
+                          java.nio.charset.StandardCharsets.UTF_8)) {
+                      writer.write(config);
+                  }
+              }
+
+              private void extract(File dir) throws IOException {
+                  if (!dir.isDirectory() && !dir.mkdirs()) throw new IOException("Cannot create runtime");
+                  String base = dir.getCanonicalPath() + File.separator;
+                  byte[] buffer = new byte[65536];
+                  try (ZipInputStream zin = new ZipInputStream(new BufferedInputStream(
+                          getAssets().open("runtime.zip", AssetManager.ACCESS_STREAMING)))) {
+                      ZipEntry entry;
+                      while ((entry = zin.getNextEntry()) != null) {
+                          File out = new File(dir, entry.getName());
+                          if (!out.getCanonicalPath().startsWith(base)) throw new IOException("Invalid asset path");
+                          if (entry.isDirectory()) {
+                              if (!out.isDirectory() && !out.mkdirs()) throw new IOException("Cannot create directory");
+                          } else {
+                              File parent = out.getParentFile();
+                              if (!parent.isDirectory() && !parent.mkdirs()) throw new IOException("Cannot create parent");
+                              try (OutputStream os = new BufferedOutputStream(new FileOutputStream(out))) {
+                                  int n;
+                                  while ((n = zin.read(buffer)) != -1) os.write(buffer, 0, n);
+                              }
+                          }
+                          zin.closeEntry();
+                      }
+                  }
+                  if (!new File(dir, "databases/default/database.sqlite").isFile()
+                          || !new File(dir, "football.config").isFile()
+                          || !new File(dir, "media/objects/helpers/green.png").isFile()
+                          || !new File(dir, "media/shaders/noise.png").isFile()
+                          || !new File(dir, "media/fonts/alegreya/AlegreyaSansSC-ExtraBold.ttf").isFile())
+                      throw new IOException("Incomplete runtime: SDL files directory");
+                  try (FileOutputStream marker = new FileOutputStream(new File(dir, ".ready-v4"))) {
+                      marker.write(1);
+                  }
+              }
+
+              private void exportTrace() {
+                  File source = new File(runtime(), "soccerhype_match.jsonl");
+                  if (!source.isFile() || source.length() == 0) {
+                      status.setText("No trace yet. Run a match first.");
+                      return;
+                  }
+                  Intent intent = new Intent(Intent.ACTION_CREATE_DOCUMENT);
+                  intent.addCategory(Intent.CATEGORY_OPENABLE);
+                  intent.setType("application/octet-stream");
+                  intent.putExtra(Intent.EXTRA_TITLE, "soccerhype_match.jsonl");
+                  startActivityForResult(intent, 42);
+              }
+
+              @Override protected void onActivityResult(int request, int result, Intent data) {
+                  super.onActivityResult(request, result, data);
+                  if (request != 42 || result != RESULT_OK || data == null || data.getData() == null) return;
+                  try (InputStream in = new BufferedInputStream(new FileInputStream(new File(runtime(), "soccerhype_match.jsonl")));
+                       OutputStream out = getContentResolver().openOutputStream(data.getData())) {
+                      if (out == null) throw new IOException("Cannot open output document");
+                      byte[] buf = new byte[65536];
+                      int n;
+                      while ((n = in.read(buf)) != -1) out.write(buf, 0, n);
+                      status.setText("Match trace exported.");
+                  } catch (IOException ex) {
+                      status.setText("Export failed: " + ex);
+                  }
+              }
+
+              private void copyLog() {
+                  StringBuilder log = new StringBuilder();
+                  for (String name : new String[]{"native-output.txt", "log.txt"}) {
+                      File file = new File(runtime(), name);
+                      if (!file.isFile()) continue;
+                      try (RandomAccessFile in = new RandomAccessFile(file, "r")) {
+                          long length = Math.min(in.length(), 48000);
+                          byte[] bytes = new byte[(int)length];
+                          in.seek(in.length() - length);
+                          in.readFully(bytes);
+                          log.append("\n--- ").append(name).append(" ---\n")
+                             .append(new String(bytes, java.nio.charset.StandardCharsets.UTF_8));
+                      } catch (IOException ex) {
+                          log.append(ex.toString());
+                      }
+                  }
+                  if (log.length() == 0) log.append("No engine log yet. ").append(status.getText());
+                  ClipboardManager clipboard = (ClipboardManager)getSystemService(Context.CLIPBOARD_SERVICE);
+                  clipboard.setPrimaryClip(ClipData.newPlainText("Engine log", log.toString()));
+                  Toast.makeText(this, "Log copied", Toast.LENGTH_SHORT).show();
+              }
+          }
+          JAVA
+          cat > lab/java/com/soccerhype/bridge/EngineActivity.java <<'JAVA'
+          package com.soccerhype.bridge;
+          import android.os.Bundle;
+          import android.content.pm.ActivityInfo;
+          import android.view.WindowManager;
+          import org.libsdl.app.SDLActivity;
+          import java.io.File;
+
+          public final class EngineActivity extends SDLActivity {
+              private static native int prepareNative(String directory);
+
+              @Override protected String[] getLibraries() {
+                  // SDL 2.32.10 is statically linked into the existing libmain.so.
+                  return new String[]{"main"};
+              }
+
+              @Override public void loadLibraries() {
+                  System.loadLibrary("labbootstrap");
+                  int error = prepareNative(getFilesDir().getAbsolutePath());
+                  if (error != 0) throw new IllegalStateException("Cannot set engine working directory, errno " + error);
+                  super.loadLibraries();
+              }
+
+              @Override protected String[] getArguments() {
+                  return new String[]{"football.config"};
+              }
+
+              @Override public void setOrientationBis(int w, int h, boolean resizable, String hint) {
+                  setRequestedOrientation(ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE);
+              }
+
+              @Override protected void onCreate(Bundle state) {
+                  getWindow().addFlags(WindowManager.LayoutParams.FLAG_FULLSCREEN | WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+                  if (android.os.Build.VERSION.SDK_INT >= 28) {
+                      WindowManager.LayoutParams attrs = getWindow().getAttributes();
+                      attrs.layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES;
+                      getWindow().setAttributes(attrs);
+                  }
+                  immersive();
+                  super.onCreate(state);
+                  immersive();
+              }
+
+              private void immersive() {
+                  getWindow().getDecorView().setSystemUiVisibility(
+                      android.view.View.SYSTEM_UI_FLAG_FULLSCREEN |
+                      android.view.View.SYSTEM_UI_FLAG_HIDE_NAVIGATION |
+                      android.view.View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY |
+                      android.view.View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN |
+                      android.view.View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION |
+                      android.view.View.SYSTEM_UI_FLAG_LAYOUT_STABLE);
+              }
+
+              @Override public void onWindowFocusChanged(boolean hasFocus) {
+                  super.onWindowFocusChanged(hasFocus);
+                  if (hasFocus) immersive();
+              }
+          }
+          JAVA
+          cat > lab/bootstrap.c <<'C'
+          #include <jni.h>
+          #include <unistd.h>
+          #include <errno.h>
+          #include <stdio.h>
+          #include <stdlib.h>
+          #include <fcntl.h>
+          JNIEXPORT jint JNICALL Java_com_soccerhype_bridge_EngineActivity_prepareNative(
+                  JNIEnv *env, jclass type, jstring directory) {
+              (void)type;
+              const char *path = (*env)->GetStringUTFChars(env, directory, 0);
+              if (!path) return ENOMEM;
+              int result = chdir(path);
+              int error = result == 0 ? 0 : errno;
+              (*env)->ReleaseStringUTFChars(env, directory, path);
+              if (error) return error;
+              setenv("SDL_ORIENTATIONS", "LandscapeLeft LandscapeRight", 1);
+              int fd = open("native-output.txt", O_WRONLY | O_CREAT | O_TRUNC, 0600);
+              if (fd >= 0) {
+                  dup2(fd, STDOUT_FILENO);
+                  dup2(fd, STDERR_FILENO);
+                  if (fd > STDERR_FILENO) close(fd);
+                  setvbuf(stdout, NULL, _IOLBF, 0);
+                  setvbuf(stderr, NULL, _IONBF, 0);
+              }
+              char cwd[4096];
+              printf("Landscape engine bootstrap ready; cwd=%s\n", getcwd(cwd, sizeof(cwd)) ? cwd : "(unavailable)");
+              if (access("media/objects/helpers/green.png", R_OK) != 0 ||
+                  access("media/shaders/noise.png", R_OK) != 0 ||
+                  access("media/fonts/alegreya/AlegreyaSansSC-ExtraBold.ttf", R_OK) != 0) {
+                  fprintf(stderr, "SDL internal-storage asset preflight failed\n");
+                  return ENOENT;
+              }
+              printf("SDL internal-storage asset preflight passed\n");
+              return 0;
+          }
+          C
+          ndk="$ANDROID_HOME/ndk/27.2.12479018"
+          "$ndk/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android28-clang" -shared -fPIC -O2 lab/bootstrap.c -o lab/lib/arm64-v8a/liblabbootstrap.so
+          readelf -h lab/lib/arm64-v8a/liblabbootstrap.so | grep AArch64
+      - name: Compile and sign APK
+        run: |
+          set -euo pipefail
+          tools="$ANDROID_HOME/build-tools/35.0.0"
+          androidjar="$ANDROID_HOME/platforms/android-35/android.jar"
+          find lab/java -name '*.java' > lab/java-sources.txt
+          # Use Java 8 platform signatures from the JDK for lambda metafactory.
+          # android.jar supplies Android APIs; D8 desugars Java 8 bytecode.
+          javac --release 8 -classpath "$androidjar" -d lab/classes @lab/java-sources.txt
+          test -f lab/classes/com/soccerhype/bridge/LauncherActivity.class
+          test -f lab/classes/com/soccerhype/bridge/EngineActivity.class
+          jar cf lab/classes.jar -C lab/classes .
+          "$tools/d8" --lib "$androidjar" --min-api 28 --output lab/dex lab/classes.jar
+          "$tools/aapt2" link -I "$androidjar" --manifest lab/AndroidManifest.xml -o lab/unsigned.apk
+          python3 - <<'PY'
+          from pathlib import Path
+          from zipfile import ZipFile, ZIP_STORED, ZIP_DEFLATED
+          with ZipFile('lab/unsigned.apk', 'a') as z:
+              for dex in Path('lab/dex').glob('classes*.dex'):
+                  z.write(dex, dex.name, ZIP_DEFLATED)
+              for so in Path('lab/lib/arm64-v8a').glob('*.so'):
+                  z.write(so, so.relative_to('lab').as_posix(), ZIP_DEFLATED)
+              z.write('lab/assets/runtime.zip', 'assets/runtime.zip', ZIP_STORED)
+          with ZipFile('lab/unsigned.apk') as z:
+              assert {'AndroidManifest.xml','classes.dex','lib/arm64-v8a/libmain.so','lib/arm64-v8a/liblabbootstrap.so','assets/runtime.zip'} <= set(z.namelist())
+              assert z.testzip() is None
+          PY
+          "$tools/zipalign" -f -P 16 4 lab/unsigned.apk lab/aligned.apk
+          keytool -genkeypair -keystore lab/debug.keystore -storepass android -keypass android -alias androiddebugkey -dname "CN=Soccer Hype Lab,O=Development,C=US" -keyalg RSA -keysize 2048 -validity 10000 -noprompt
+          "$tools/apksigner" sign --ks lab/debug.keystore --ks-pass pass:android --key-pass pass:android --out lab/Soccer-Hype-Bridge-Recorder.apk lab/aligned.apk
+          "$tools/apksigner" verify --verbose lab/Soccer-Hype-Bridge-Recorder.apk | tee lab/signature.txt
+          "$tools/aapt" dump badging lab/Soccer-Hype-Bridge-Recorder.apk | tee lab/apk-info.txt
+          grep -q 'arm64-v8a' lab/apk-info.txt
+          grep -q 'com.soccerhype.bridge.LauncherActivity' lab/apk-info.txt
+          "$tools/aapt" dump xmltree lab/Soccer-Hype-Bridge-Recorder.apk AndroidManifest.xml > lab/manifest-info.txt
+          ls -lh lab/Soccer-Hype-Bridge-Recorder.apk
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Soccer-Hype-Bridge-Recorder-APK
+          path: lab/Soccer-Hype-Bridge-Recorder.apk
+          if-no-files-found: error
+          compression-level: 0
+      - name: Upload packaging diagnostics
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: apk-packaging-diagnostics
+          path: |
+            lab/architecture.txt
+            lab/dependencies.txt
+            lab/native-symbols.txt
+            lab/signature.txt
+            lab/apk-info.txt
+            lab/manifest-info.txt
+          if-no-files-found: warn
