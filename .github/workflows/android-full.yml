@@ -1,0 +1,47 @@
+name: Android full native build
+on:
+  push:
+    branches: [android-port]
+    paths:
+      - '.github/workflows/android-full.yml'
+      - 'scripts/prepare_android_native.py'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  native:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - name: Prepare isolated Android source
+        run: python3 scripts/prepare_android_native.py
+      - name: Configure Android toolchain
+        run: |
+          set -eu
+          sdk="$ANDROID_HOME"
+          ndk="$sdk/ndk/27.2.12479018"
+          if [ ! -f "$ndk/build/cmake/android.toolchain.cmake" ]; then
+            "$sdk/cmdline-tools/latest/bin/sdkmanager" "ndk;27.2.12479018"
+          fi
+          echo "ANDROID_NDK_HOME=$ndk" >> "$GITHUB_ENV"
+      - name: Build dependencies and native game
+        run: |
+          set -eu
+          git clone --depth 1 https://github.com/microsoft/vcpkg.git "$RUNNER_TEMP/vcpkg"
+          "$RUNNER_TEMP/vcpkg/bootstrap-vcpkg.sh" -disableMetrics
+          cmake -S . -B build-android -G Ninja \
+            -DCMAKE_TOOLCHAIN_FILE="$RUNNER_TEMP/vcpkg/scripts/buildsystems/vcpkg.cmake" \
+            -DVCPKG_TARGET_TRIPLET=arm64-android \
+            -DANDROID_ABI=arm64-v8a -DANDROID_PLATFORM=android-24 \
+            -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=OFF
+          cmake --build build-android --target gameplayfootball --parallel 2
+      - name: Verify native library
+        run: |
+          test -f build-android/libmain.so
+          file build-android/libmain.so
+      - uses: actions/upload-artifact@v4
+        with:
+          name: android-native-library-not-apk
+          path: build-android/libmain.so
+          if-no-files-found: error
