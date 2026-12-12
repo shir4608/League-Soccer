@@ -74,6 +74,8 @@ jobs:
           with (root/'databases/default/database.sqlite').open('rb') as f:
               assert f.read(16) == b'SQLite format 3\x00', 'Missing SQLite database or LFS payload'
           assert (root/'media/objects/helpers/green.ase').stat().st_size > 100
+          for image in ('media/objects/helpers/green.png', 'media/shaders/noise.png'):
+              assert (root/image).read_bytes().startswith(b'\x89PNG\r\n\x1a\n'), image
           assert (root/'media/fonts/alegreya/AlegreyaSansSC-ExtraBold.ttf').stat().st_size > 1000
           for shader in (root/'media/shaders').glob('*.frag'):
               assert '#version 300 es' in shader.read_text(), shader
@@ -103,7 +105,7 @@ jobs:
         run: |
           set -euo pipefail
           cat > lab/AndroidManifest.xml <<'XML'
-          <manifest xmlns:android="http://schemas.android.com/apk/res/android" package="com.soccerhype.lab" android:versionCode="1" android:versionName="0.1-landscape">
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android" package="com.soccerhype.lab" android:versionCode="2" android:versionName="0.2-landscape">
             <uses-sdk android:minSdkVersion="28" android:targetSdkVersion="34"/>
             <uses-feature android:glEsVersion="0x00030000" android:required="true"/>
             <application android:label="Soccer Hype Engine Lab" android:allowBackup="false" android:extractNativeLibs="true" android:theme="@android:style/Theme.Material.NoActionBar">
@@ -134,7 +136,7 @@ jobs:
           public final class LauncherActivity extends Activity {
               private TextView status;
               private Button start;
-              private File runtime() { return new File(getFilesDir(), "runtime"); }
+              private File runtime() { return getFilesDir(); }
 
               @Override public void onCreate(Bundle state) {
                   super.onCreate(state);
@@ -168,9 +170,12 @@ jobs:
                   new Thread(() -> {
                       try {
                           File dir = runtime();
-                          if (!new File(dir, ".ready-v1").isFile()
+                          if (!new File(dir, ".ready-v2").isFile()
                                   || !new File(dir, "databases/default/database.sqlite").isFile()
-                                  || !new File(dir, "media/shaders/simple.vert").isFile()) {
+                                  || !new File(dir, "media/shaders/simple.vert").isFile()
+                                  || !new File(dir, "media/objects/helpers/green.png").isFile()
+                                  || !new File(dir, "media/shaders/noise.png").isFile()
+                                  || !new File(dir, "media/fonts/alegreya/AlegreyaSansSC-ExtraBold.ttf").isFile()) {
                               extract(dir);
                           }
                           runOnUiThread(() -> {
@@ -211,8 +216,12 @@ jobs:
                       }
                   }
                   if (!new File(dir, "databases/default/database.sqlite").isFile()
-                          || !new File(dir, "football.config").isFile()) throw new IOException("Incomplete runtime");
-                  try (FileOutputStream marker = new FileOutputStream(new File(dir, ".ready-v1"))) {
+                          || !new File(dir, "football.config").isFile()
+                          || !new File(dir, "media/objects/helpers/green.png").isFile()
+                          || !new File(dir, "media/shaders/noise.png").isFile()
+                          || !new File(dir, "media/fonts/alegreya/AlegreyaSansSC-ExtraBold.ttf").isFile())
+                      throw new IOException("Incomplete runtime: SDL files directory");
+                  try (FileOutputStream marker = new FileOutputStream(new File(dir, ".ready-v2"))) {
                       marker.write(1);
                   }
               }
@@ -258,7 +267,7 @@ jobs:
 
               @Override public void loadLibraries() {
                   System.loadLibrary("labbootstrap");
-                  int error = prepareNative(new File(getFilesDir(),"runtime").getAbsolutePath());
+                  int error = prepareNative(getFilesDir().getAbsolutePath());
                   if (error != 0) throw new IllegalStateException("Cannot set engine working directory, errno " + error);
                   super.loadLibraries();
               }
@@ -302,7 +311,15 @@ jobs:
                   setvbuf(stdout, NULL, _IOLBF, 0);
                   setvbuf(stderr, NULL, _IONBF, 0);
               }
-              printf("Landscape engine bootstrap ready\n");
+              char cwd[4096];
+              printf("Landscape engine bootstrap ready; cwd=%s\n", getcwd(cwd, sizeof(cwd)) ? cwd : "(unavailable)");
+              if (access("media/objects/helpers/green.png", R_OK) != 0 ||
+                  access("media/shaders/noise.png", R_OK) != 0 ||
+                  access("media/fonts/alegreya/AlegreyaSansSC-ExtraBold.ttf", R_OK) != 0) {
+                  fprintf(stderr, "SDL internal-storage asset preflight failed\n");
+                  return ENOENT;
+              }
+              printf("SDL internal-storage asset preflight passed\n");
               return 0;
           }
           C
