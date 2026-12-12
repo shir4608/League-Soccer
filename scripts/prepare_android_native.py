@@ -35,7 +35,7 @@ s = replace(s, "  SDL_GL_SetAttribute(SDL_GL_RED_SIZE, 8);", """  SDL_GL_SetAttr
   SDL_GL_SetAttribute(SDL_GL_CONTEXT_MINOR_VERSION, 0);
   SDL_GL_SetAttribute(SDL_GL_RED_SIZE, 8);""")
 s = replace(s, "  mapping.glClearDepth(1.0);", "  mapping.glClearDepthf(1.0f);")
-s = replace(s, "  mapping.glDisable(GL_MULTISAMPLE);", "  // ES manages multisampling through the context configuration.")
+s = s.replace("  mapping.glDisable(GL_MULTISAMPLE);", "  // ES manages multisampling through the context configuration.")
 # These fixed-function compatibility methods have no live renderer callers.
 for line in [
     "  mapping.glColor4f(color.coords[0], color.coords[1], color.coords[2], alpha);",
@@ -118,6 +118,7 @@ s = replace(s, "  add_executable(gameplayfootball ${CORE_SOURCES} ${CORE_HEADERS
             """  add_library(gameplayfootball SHARED ${CORE_SOURCES} ${CORE_HEADERS})
   set_target_properties(gameplayfootball PROPERTIES OUTPUT_NAME main)
   set(CMAKE_POSITION_INDEPENDENT_CODE ON)""".replace(r"\$", "$"))
+s = replace(s, "# Source files\ninclude(sources.cmake)", '# Source files\ninclude_directories(SYSTEM "${VCPKG_INSTALLED_DIR}/${VCPKG_TARGET_TRIPLET}/include")\ninclude(sources.cmake)')
 s = replace(s, "set(CMAKE_CXX_STANDARD 17)", "set(CMAKE_POSITION_INDEPENDENT_CODE ON)\nset(CMAKE_CXX_STANDARD 17)")
 s = replace(s, "  if(GF_SDL2MAIN_TARGET AND NOT WIN32)", "  if(GF_SDL2MAIN_TARGET AND NOT WIN32 AND NOT ANDROID)")
 s = replace(s, "  find_package(OpenAL QUIET)", "  # First Android build uses the existing NullAudioRenderer.")
