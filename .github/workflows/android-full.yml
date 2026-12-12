@@ -88,7 +88,8 @@ jobs:
           grep -q AArch64 android-architecture.txt
           "$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-readelf" -d build-android/libmain.so | tee android-dependencies.txt
           "$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-nm" -D --defined-only build-android/libmain.so > android-exported-symbols.txt
-          grep -E '[[:space:]]SDL_main      - uses: actions/upload-artifact@v4
+          grep -E '[[:space:]]SDL_main$' android-exported-symbols.txt
+      - uses: actions/upload-artifact@v4
         with:
           name: android-native-library-not-apk
           path: |
@@ -114,11 +115,3 @@ jobs:
         with:
           path: ~/.cache/vcpkg/archives
           key: vcpkg-android-arm64-api28-ndk27-${{ hashFiles('vcpkg.json', 'scripts/prepare_android_native.py') }}
- android-exported-symbols.txt
-      - uses: actions/upload-artifact@v4
-        with:
-          name: android-native-library-not-apk
-          path: |
-            build-android/libmain.so
-            android-architecture.txt
-          if-no-files-found: error
