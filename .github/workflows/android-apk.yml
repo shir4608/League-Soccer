@@ -15,12 +15,12 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: b114a9528712fd3255ac79e98d12c71a4d03aa25
+          ref: 999c71bf8fa847657843a194a87cc1d7cdbcd4bb
           lfs: true
       - uses: actions/download-artifact@v4
         with:
           name: android-native-library-not-apk
-          run-id: 49020092204
+          run-id: 49021722223
           github-token: ${{ github.token }}
           path: native-artifact
       - name: Set up packaging tools
@@ -113,7 +113,7 @@ jobs:
         run: |
           set -euo pipefail
           cat > lab/AndroidManifest.xml <<'XML'
-          <manifest xmlns:android="http://schemas.android.com/apk/res/android" package="com.soccerhype.lab" android:versionCode="4" android:versionName="0.4-landscape">
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android" package="com.soccerhype.lab" android:versionCode="5" android:versionName="0.5-landscape">
             <uses-sdk android:minSdkVersion="28" android:targetSdkVersion="34"/>
             <uses-feature android:glEsVersion="0x00030000" android:required="true"/>
             <application android:label="Soccer Hype Engine Lab" android:allowBackup="false" android:extractNativeLibs="true" android:theme="@android:style/Theme.Material.NoActionBar">
@@ -144,6 +144,7 @@ jobs:
           public final class LauncherActivity extends Activity {
               private TextView status;
               private Button start;
+              private Spinner renderMode;
               private File runtime() { return getFilesDir(); }
 
               @Override public void onCreate(Bundle state) {
@@ -161,6 +162,12 @@ jobs:
                   status.setText("Original landscape camera | AI vs AI");
                   status.setGravity(Gravity.CENTER);
                   root.addView(status);
+                  renderMode = new Spinner(this);
+                  ArrayAdapter<String> modes = new ArrayAdapter<>(this, android.R.layout.simple_spinner_item,
+                          new String[]{"Original rendering", "Geometry / albedo", "Lighting buffer", "Ambient occlusion"});
+                  modes.setDropDownViewResource(android.R.layout.simple_spinner_dropdown_item);
+                  renderMode.setAdapter(modes);
+                  root.addView(renderMode);
                   start = new Button(this);
                   start.setText("START MATCH");
                   start.setOnClickListener(v -> prepareAndStart());
@@ -173,12 +180,13 @@ jobs:
               }
 
               private void prepareAndStart() {
+                  final int selectedMode = renderMode.getSelectedItemPosition();
                   start.setEnabled(false);
                   status.setText("Preparing original game files...");
                   new Thread(() -> {
                       try {
                           File dir = runtime();
-                          if (!new File(dir, ".ready-v4").isFile()
+                          if (!new File(dir, ".ready-v5").isFile()
                                   || !new File(dir, "databases/default/database.sqlite").isFile()
                                   || !new File(dir, "media/shaders/simple.vert").isFile()
                                   || !new File(dir, "media/objects/helpers/green.png").isFile()
@@ -187,6 +195,9 @@ jobs:
                               extract(dir);
                           }
                           configureDisplay(dir);
+                          try (Writer writer = new OutputStreamWriter(new FileOutputStream(new File(dir, "render_debug.txt")), java.nio.charset.StandardCharsets.UTF_8)) {
+                              writer.write(Integer.toString(selectedMode));
+                          }
                           runOnUiThread(() -> {
                               start.setEnabled(true);
                               status.setText("Starting original engine...");
@@ -248,7 +259,7 @@ jobs:
                           || !new File(dir, "media/shaders/noise.png").isFile()
                           || !new File(dir, "media/fonts/alegreya/AlegreyaSansSC-ExtraBold.ttf").isFile())
                       throw new IOException("Incomplete runtime: SDL files directory");
-                  try (FileOutputStream marker = new FileOutputStream(new File(dir, ".ready-v4"))) {
+                  try (FileOutputStream marker = new FileOutputStream(new File(dir, ".ready-v5"))) {
                       marker.write(1);
                   }
               }
