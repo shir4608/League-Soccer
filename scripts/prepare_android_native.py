@@ -12,6 +12,13 @@ def replace(s, old, new):
         raise RuntimeError("Upstream source changed: " + old[:120])
     return s.replace(old, new, 1)
 
+# Android defines __linux__ but bionic does not expose pthread_setaffinity_np.
+# This is a disabled-by-default debug CPU-pinning path, not worker scheduling.
+p = root / "src/framework/workerthread.cpp"
+s = p.read_text()
+s = replace(s, "#ifdef __linux__", "#if defined(__linux__) && !defined(__ANDROID__)")
+p.write_text(s)
+
 p = renderer / "sdl_glfuncs.h"
 s = p.read_text()
 # Legacy fixed-function entries are not available in an ES 3 context.
