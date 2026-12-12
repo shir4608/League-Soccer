@@ -33,15 +33,24 @@ jobs:
           cmake -S . -B build-android -G Ninja \
             -DCMAKE_TOOLCHAIN_FILE="$RUNNER_TEMP/vcpkg/scripts/buildsystems/vcpkg.cmake" \
             -DVCPKG_TARGET_TRIPLET=arm64-android \
+            -DVCPKG_CHAINLOAD_TOOLCHAIN_FILE="$ANDROID_NDK_HOME/build/cmake/android.toolchain.cmake" \
+            -DCMAKE_SYSTEM_NAME=Android \
+            -DANDROID_NDK="$ANDROID_NDK_HOME" \
             -DANDROID_ABI=arm64-v8a -DANDROID_PLATFORM=android-24 \
             -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=OFF
+          grep -E 'CMAKE_(C|CXX)_COMPILER:.*clang' build-android/CMakeCache.txt
+          grep -hE 'set\\(CMAKE_SYSTEM_NAME "Android"\\)' build-android/CMakeFiles/*/CMakeSystem.cmake
           cmake --build build-android --target gameplayfootball --parallel 2
       - name: Verify native library
         run: |
           test -f build-android/libmain.so
           file build-android/libmain.so
+          "$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-readelf" -h build-android/libmain.so | tee android-architecture.txt
+          grep -q AArch64 android-architecture.txt
       - uses: actions/upload-artifact@v4
         with:
           name: android-native-library-not-apk
-          path: build-android/libmain.so
+          path: |
+            build-android/libmain.so
+            android-architecture.txt
           if-no-files-found: error
