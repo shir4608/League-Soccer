@@ -144,3 +144,124 @@ for p in sorted(shaders.glob("*.frag")):
         src = src.replace(old, "  stdout = vec4(fragColor, 1.0);")
     p.write_text(src)
 print("Android 0.4 renderer corrections applied.")
+
+
+# Android 0.5: match upload format to texture storage, not the SDL alpha flag.
+# The desktop permits conversions that ES rejects with GL_INVALID_OPERATION.
+s = renderer.read_text()
+edit("int OpenGLRenderer3D::CreateTexture(e_InternalPixelFormat internalPixelFormat,", """namespace {
+std::map<GLuint, GLenum> androidUploadFormats;
+
+GLenum AndroidUploadFormat(GLenum internal, GLenum fallback) {
+  switch (internal) {
+    case GL_RGB8:
+    case GL_SRGB8: return GL_RGB;
+    case GL_RGBA8:
+    case GL_SRGB8_ALPHA8:
+    case GL_RGBA4:
+    case GL_RGB5_A1:
+    case GL_RGBA16F:
+    case GL_RGBA32F: return GL_RGBA;
+    default: return fallback;
+  }
+}
+}
+
+int OpenGLRenderer3D::CreateTexture(e_InternalPixelFormat internalPixelFormat,""")
+edit("""    mapping.glTexImage2D(GL_TEXTURE_2D, 0, internalFormat, width,
+                         height, 0, GetGLPixelFormat(pixelFormat), dataType, nullptr);""",
+     """    const GLenum uploadFormat = AndroidUploadFormat(internalFormat, GetGLPixelFormat(pixelFormat));
+    androidUploadFormats[texID] = uploadFormat;
+    ReportAndroidGLErrors("before texture allocation");
+    mapping.glTexImage2D(GL_TEXTURE_2D, 0, internalFormat, width,
+                         height, 0, uploadFormat, dataType, nullptr);
+    GLenum allocationError = mapping.glGetError();
+    if (allocationError != GL_NO_ERROR) {
+      printf("[GLES] alloc id=%u internal=0x%x format=0x%x type=0x%x %dx%d error=0x%x\\n",
+             texID, internalFormat, uploadFormat, dataType, width, height, allocationError);
+    }""")
+edit("""  const GLenum uploadFormat = GetGLPixelFormat(pixelFormat);
+  const auto packed = PackAndroidSurface(source, uploadFormat);""",
+     """  const GLenum uploadFormat = AndroidUploadFormat(GetGLInternalPixelFormat(internalPixelFormat),
+                                                   GetGLPixelFormat(pixelFormat));
+  androidUploadFormats[textureID] = uploadFormat;
+  ReportAndroidGLErrors("before resize");
+  const auto packed = PackAndroidSurface(source, uploadFormat);""")
+edit("""  GLint type2 = (alpha) ? GL_RGBA : GL_RGB;""",
+     """  const auto formatIt = androidUploadFormats.find(textureID);
+  const GLenum type2 = formatIt == androidUploadFormats.end()
+      ? (alpha ? GL_RGBA : GL_RGB) : formatIt->second;
+  ReportAndroidGLErrors("before texture update");""")
+edit("""  ReportAndroidGLErrors("update texture");""", """  const GLenum updateError = mapping.glGetError();
+  if (updateError != GL_NO_ERROR) {
+    static unsigned failures = 0;
+    if (failures++ < 24)
+      printf("[GLES] upload id=%d format=0x%x source=0x%x %dx%d pitch=%d error=0x%x\\n",
+             textureID, type2, source->format->format, w, h, source->pitch, updateError);
+  }""")
+edit("""  mapping.glDeleteTextures(1, &texID);""", """  androidUploadFormats.erase(texID);
+  mapping.glDeleteTextures(1, &texID);""")
+edit("""  mapping.glDrawBuffers(static_cast<GLsizei>(targetAttachments.size()), targets.data());
+  ReportAndroidGLErrors("draw buffers");""", """  ReportAndroidGLErrors("before draw buffers");
+  mapping.glDrawBuffers(static_cast<GLsizei>(targetAttachments.size()), targets.data());
+  GLenum error = mapping.glGetError();
+  if (error != GL_NO_ERROR) {
+    static unsigned failures = 0;
+    if (failures++ < 12) {
+      GLint framebuffer = 0;
+      mapping.glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &framebuffer);
+      printf("[GLES] draw buffers fbo=%d count=%zu error=0x%x targets=", framebuffer, targets.size(), error);
+      for (GLenum target : targets) printf(" 0x%x", target);
+      printf("\\n");
+    }
+  }""")
+# Ensure the lighting shader uses the same attribute slot as the quad.
+import re
+s, n = re.subn(r'  if \(name == "lighting"\) \{\s*\}\n  if \(name == "postprocess"\)', '  if (name == "lighting") {\n    mapping.glBindAttribLocation(shader.programID, 0, "position");\n  }\n  if (name == "postprocess")', s, count=1)
+assert n == 1, "lighting attribute block"
+edit("""void OpenGLRenderer3D::UseShader(const std::string& name) {
+  std::map""", """void OpenGLRenderer3D::UseShader(const std::string& name) {
+  if (currentShader != shaders.end())
+    ReportAndroidGLErrors(currentShader->first.c_str());
+  std::map""")
+renderer.write_text(s)
+
+# Diagnostic views: 0 original; 1 raw geometry/albedo; 2 lighting buffer;
+# 3 SSAO modifier. Optional file in app-private runtime directory.
+p = root / "src/systems/graphics/rendering/r3d_messages.cpp"
+src = p.read_text()
+def message_edit(old, new):
+    global src
+    assert src.count(old) == 1, (old[:100], src.count(old))
+    src = src.replace(old, new, 1)
+message_edit('#include "r3d_messages.hpp"', '#include "r3d_messages.hpp"\n#include <fstream>')
+message_edit('  renderer->UseShader("postprocess");', '''  renderer->UseShader("postprocess");
+  static const int labDebugMode = []() {
+    int mode = 0;
+    std::ifstream input("render_debug.txt");
+    if (!(input >> mode) || mode < 0 || mode > 3) mode = 0;
+    printf("[GLES] render debug mode %d\\n", mode);
+    return mode;
+  }();
+  renderer->SetUniformInt("postprocess", "labDebugMode", labDebugMode);''')
+message_edit('  renderer->BindTexture(view.accumBuffer_AccumTexID);',
+             '  renderer->BindTexture(labDebugMode == 1 ? view.gBuffer_AlbedoTexID : view.accumBuffer_AccumTexID);')
+p.write_text(src)
+
+p = shaders / "postprocess.frag"
+src = p.read_text()
+assert src.count("uniform float fogScale;") == 1
+src = src.replace("uniform float fogScale;", "uniform float fogScale;\nuniform int labDebugMode;")
+old = "  vec3 base = accum.rgb;"
+assert src.count(old) == 1
+src = src.replace(old, """  if (labDebugMode == 1 || labDebugMode == 2) {
+    stdout = vec4(pow(clamp(accum.rgb, 0.0, 1.0), vec3(1.0 / 2.2)), 1.0);
+    return;
+  }
+  if (labDebugMode == 3) {
+    stdout = vec4(vec3(texture(map_modifier, texCoord).g), 1.0);
+    return;
+  }
+  vec3 base = accum.rgb;""")
+p.write_text(src)
+print("Android 0.5 storage format and diagnostic views prepared.")
