@@ -1,0 +1,61 @@
+name: Android native foundation
+on:
+  push:
+    branches: [android-port]
+    paths:
+      - '.github/workflows/android-native.yml'
+      - 'CMakeLists.txt'
+      - 'sources.cmake'
+      - 'src/**'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  arm64-foundation:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Boost headers
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends libboost-dev ninja-build
+          mkdir -p "$RUNNER_TEMP/gf-headers"
+          cp -a /usr/include/boost "$RUNNER_TEMP/gf-headers/"
+      - name: Locate Android NDK
+        run: |
+          set -euo pipefail
+          sdk="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-}}"
+          test -n "$sdk"
+          ndk="$sdk/ndk/27.2.12479018"
+          if [ ! -f "$ndk/build/cmake/android.toolchain.cmake" ]; then
+            "$sdk/cmdline-tools/latest/bin/sdkmanager" "ndk;27.2.12479018"
+          fi
+          test -f "$ndk/build/cmake/android.toolchain.cmake"
+          echo "GF_NDK=$ndk" >> "$GITHUB_ENV"
+      - name: Configure unmodified native foundation for Android arm64
+        run: |
+          cmake -S . -B build-android -G Ninja \
+            -DCMAKE_TOOLCHAIN_FILE="$GF_NDK/build/cmake/android.toolchain.cmake" \
+            -DANDROID_ABI=arm64-v8a -DANDROID_PLATFORM=android-24 \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DGAMEPLAYFOOTBALL_BUILD_GAME=OFF -DBUILD_TESTING=OFF \
+            -DCMAKE_DISABLE_FIND_PACKAGE_Boost=TRUE \
+            -DCMAKE_DISABLE_FIND_PACKAGE_boost_signals2=TRUE \
+            -DGF_BOOST_HEADER_DIR="$RUNNER_TEMP/gf-headers"
+      - name: Compile original math and ball physics libraries
+        run: cmake --build build-android --target gf_mathlib gf_ballphysicslib --parallel 2
+      - name: Verify target object architecture
+        run: |
+          set -euo pipefail
+          bin="$GF_NDK/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          "$bin/llvm-readelf" -h build-android/libgf_ballphysicslib.a | tee android-architecture.txt
+          grep -q 'AArch64' android-architecture.txt
+      - uses: actions/upload-artifact@v4
+        with:
+          name: android-arm64-foundation-not-apk
+          path: |
+            build-android/libgf_mathlib.a
+            build-android/libgf_ballphysicslib.a
+            android-architecture.txt
+          if-no-files-found: error
