@@ -5,6 +5,7 @@ on:
     paths:
       - '.github/workflows/android-full.yml'
       - 'scripts/prepare_android_native.py'
+      - 'scripts/prepare_android_render_fix.py'
   workflow_dispatch:
 permissions:
   contents: read
@@ -15,7 +16,9 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: Prepare isolated Android source
-        run: python3 scripts/prepare_android_native.py
+        run: |
+          python3 scripts/prepare_android_native.py
+          python3 scripts/prepare_android_render_fix.py
       - name: Configure Android toolchain
         run: |
           set -eu
