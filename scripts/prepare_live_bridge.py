@@ -15,8 +15,11 @@ def edit(path,a,b):
 rd=root/"src/systems/graphics/rendering"
 interface=(rd/"interface_renderer3d.hpp").read_text()
 body=interface.split("class Renderer3D : public Thread {",1)[1].split("protected:",1)[0]
-methods=re.findall(r"(?:virtual\s+)?([\w:&]+)\s+(\w+|operator\(\))\s*\((.*?)\)\s*=\s*0\s*;",body,re.S)
+methods=re.findall(r"(?:virtual\s+)?([\w:&]+)\s+(operator\(\)|\w+)\s*\((.*?)\)\s*=\s*0\s*;",body,re.S)
 assert len(methods)>45, len(methods)
+# Match operator() before the generic identifier alternative; otherwise its
+# empty fallback body exits immediately and the context command waits forever.
+assert sum(name == 'operator()' and not args.strip() for _,name,args in methods) == 1, 'Renderer thread entry was not parsed correctly'
 special={
  "CreateContext":"w_=width; h_=height; b_=bpp; printf(\"[live init] virtual context ready %dx%d\\n\",w_,h_); fflush(stdout); return true;",
  "CreateView":"""View v{}; v.target=e_ViewRenderTarget_Context;
@@ -64,6 +67,7 @@ for ret,name,args in methods:
     assert code is not None,(ret,name)
     out.append(f"  {ret} {name}({args}) override {{ {code} }}")
 out+=[' private:','  int w_=1280,h_=720,b_=32,next_=1;','  float fov_=40;','};','} // namespace blunted']
+assert any("void operator()() override" in line and "renderer thread entered" in line and "messageQueue.WaitForMessage" in line for line in out), "Generated null renderer is missing its command loop"
 (rd/"bridge_null_renderer.hpp").write_text("\n".join(out)+"\n")
 edit("src/systems/graphics/graphics_system.cpp",'#include "graphics_system.hpp"','#include "graphics_system.hpp"\n#include "rendering/bridge_null_renderer.hpp"\n#include <cstdlib>')
 edit("src/systems/graphics/graphics_system.cpp",'  if (config.Get("graphics3d_renderer", "opengl") == "opengl")\n    renderer3DTask = new OpenGLRenderer3D();','  if (std::getenv("SOCCERHYPE_LIVE")) {\n    printf("[live init] selecting null renderer\\\\n"); fflush(stdout);\n    renderer3DTask = new BridgeNullRenderer();\n  } else if (config.Get("graphics3d_renderer", "opengl") == "opengl")\n    renderer3DTask = new OpenGLRenderer3D();')
