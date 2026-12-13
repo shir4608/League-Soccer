@@ -82,6 +82,11 @@ func _ready() -> void:
     source_sk=find_skeleton(source)
     anim=find_anim(source)
     bounds=measure(model)
+    # Imported base has its feet near z=0 and head toward negative z.
+    # Rotate the whole instance, preserving local skeleton and bind transforms.
+    if bounds.size.z>bounds.size.y*1.5:
+        model.rotation.x+=PI/2.0
+        bounds=measure(model)
     if bounds.size.y>0.01:
         model.position-=Vector3(bounds.get_center().x,bounds.position.y,bounds.get_center().z)
     prepare_materials(model)
@@ -109,7 +114,7 @@ func _ready() -> void:
     add_button(controls,"ART LOOK",cycle_style)
     clip_button=add_button(controls,"NEXT MOTION",next_motion)
     add_button(controls,"REST",rest_pose)
-    loaded_ok=target_sk!=null and source_sk!=null and pairs.size()>=13 and not kit_materials.is_empty() and not clips.is_empty()
+    loaded_ok=target_sk!=null and source_sk!=null and pairs.size()>=13 and not kit_materials.is_empty() and not clips.is_empty() and bounds.size.y>1.2 and bounds.size.y<2.5 and bounds.size.y>bounds.size.z
     if not loaded_ok:
         push_error("FOUNDRY VALIDATION FAILED: rig / kit / animations")
     print("FOUNDRY_VALIDATION ",loaded_ok," pairs=",pairs.size()," clips=",clips.size()," kit=",kit_materials.size()," bounds=",bounds)
