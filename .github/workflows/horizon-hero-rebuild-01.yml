@@ -172,7 +172,7 @@ jobs:
           (out/'report.json').write_text(json.dumps(report,indent=2))
           print(json.dumps(report,indent=2))
           scene=bpy.context.scene;scene.render.engine='CYCLES';scene.cycles.device='CPU'
-          scene.cycles.samples=32;scene.cycles.use_denoising=True
+          scene.cycles.samples=96;scene.cycles.use_denoising=False
           scene.render.resolution_x=840;scene.render.resolution_y=1080;scene.render.resolution_percentage=100
           scene.world=bpy.data.worlds.new('Clay studio');scene.world.use_nodes=True
           scene.world.node_tree.nodes['Background'].inputs[0].default_value=(.17,.17,.17,1)
