@@ -1,0 +1,226 @@
+name: Horizon Native Rig Reconstruction
+on:
+  push:
+    branches: [horizon-blender-lab]
+    paths: ['.github/workflows/horizon-native-rig-reconstruction.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+jobs:
+  reconstruct:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - name: Retrieve verified native capture
+        uses: actions/download-artifact@v4
+        with:
+          name: horizon-native-geometry-capture
+          run-id: 49157552508
+          github-token: ${{ github.token }}
+          path: capture
+      - name: Install Blender
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y blender python3-numpy
+      - name: Reconstruct measured hierarchy and verify every captured vertex
+        run: |
+          mkdir -p native-rig-review
+          cat >/tmp/reconstruct.py <<'PY'
+          import bpy, csv, json, math, hashlib, struct
+          import xml.etree.ElementTree as ET
+          from pathlib import Path
+          from mathutils import Vector, Quaternion, Matrix
+          root=Path.cwd()
+          out=root/'native-rig-review'
+          source=root/'capture/geometry.csv'
+          rows=list(csv.reader(source.open()))
+          assert rows[-1]==['CAPTURE_COMPLETE']
+          scale=float(rows[0][1])
+          frames=[]; frame=None
+          for r in rows:
+              tag=r[0]
+              if tag=='FRAME':
+                  frame={'clip':r[1],'frame':int(r[2]),'joints':{},'verts':{},'faces':{}}
+              elif tag=='JOINT':
+                  v=list(map(float,r[3:]))
+                  frame['joints'][int(r[1])]=(r[2],Vector(v[:3])*scale,Vector(v[3:6])*scale,Quaternion((v[9],*v[6:9])).normalized())
+              elif tag=='VERT':
+                  key=(int(r[1]),int(r[2]))
+                  frame['verts'][key]=(Vector(map(float,r[3:6])),Vector(map(float,r[6:9])),[(int(j),float(w)) for j,w in zip(r[9::2],r[10::2])])
+              elif tag=='INDEX':
+                  a=list(map(int,r[2:]));frame['faces'][int(r[1])]=[tuple(a[i:i+3]) for i in range(0,len(a),3)]
+              elif tag=='END_FRAME':
+                  frames.append(frame);frame=None
+          assert len(frames)==44 and len(frames[0]['verts'])==542
+          rest=frames[0]
+          parents={}
+          def walk(el,parent=None):
+              n=el.findtext('name').strip();parents[n]=parent
+              for child in el.findall('node'):walk(child,n)
+          for el in ET.parse(root/'data/media/objects/players/player.object').getroot().findall('node'):walk(el)
+          names=[rest['joints'][i][0] for i in sorted(rest['joints'])]
+          assert names==list(parents) and len(names)==13
+          bpy.ops.wm.read_factory_settings(use_empty=True)
+          rig_data=bpy.data.armatures.new('Native measured skeleton')
+          rig=bpy.data.objects.new('NativePlayer',rig_data);bpy.context.collection.objects.link(rig)
+          bpy.context.view_layer.objects.active=rig;rig.select_set(True)
+          bpy.ops.object.mode_set(mode='EDIT')
+          for j in sorted(rest['joints']):
+              n,p,_,_=rest['joints'][j]
+              b=rig_data.edit_bones.new(n);b.head=p;b.tail=p+Vector((0,.09,0))
+              if parents[n]:b.parent=rig_data.edit_bones[parents[n]]
+              b.use_connect=False
+          bpy.ops.object.mode_set(mode='OBJECT')
+          assert all(abs(b.matrix_local.to_quaternion().w)>.99999 for b in rig_data.bones)
+          rig.show_in_front=True
+          rig.animation_data_create()
+          objects={}
+          clay=bpy.data.materials.new('Neutral comparison clay');clay.diffuse_color=(.43,.43,.43,1)
+          for g,fs in sorted(rest['faces'].items()):
+              keys=sorted(k for k in rest['verts'] if k[0]==g)
+              lookup={k[1]:i for i,k in enumerate(keys)}
+              mesh=bpy.data.meshes.new('Native part %02d'%g)
+              mesh.from_pydata([rest['verts'][k][0] for k in keys],[],[[lookup[i] for i in f] for f in fs]);mesh.update()
+              ob=bpy.data.objects.new(mesh.name,mesh);bpy.context.collection.objects.link(ob);ob.parent=rig
+              mesh.materials.append(clay)
+              for n in names:ob.vertex_groups.new(name=n)
+              for i,k in enumerate(keys):
+                  for j,w in rest['verts'][k][2]:ob.vertex_groups[names[j]].add([i],w,'REPLACE')
+              mod=ob.modifiers.new('Measured engine skin weights','ARMATURE');mod.object=rig
+              mod.use_deform_preserve_volume=False
+              objects[g]=(ob,keys)
+          def set_pose(f):
+              # Convert measured global joint transforms into hierarchical pose bases.
+              # Preserve original local hierarchy and keep root translation in armature object.
+              global_m={}
+              root_id=names.index('body')
+              root_pos=f['joints'][root_id][2]-rest['joints'][root_id][1]
+              rig.location=root_pos
+              for j in sorted(f['joints']):
+                  n,_,p,q=f['joints'][j]
+                  global_m[n]=Matrix.Translation(p-root_pos)@q.to_matrix().to_4x4()
+              for n in names:
+                  b=rig.pose.bones[n]
+                  b.rotation_mode='QUATERNION'
+                  local_rest=b.bone.matrix_local
+                  if b.parent:
+                      local_rest=b.parent.bone.matrix_local.inverted()@local_rest
+                      basis=local_rest.inverted()@global_m[b.parent.name].inverted()@global_m[n]
+                  else:basis=local_rest.inverted()@global_m[n]
+                  b.location,b.rotation_quaternion,b.scale=basis.decompose()
+              bpy.context.view_layer.update()
+          def compare(f):
+              dg=bpy.context.evaluated_depsgraph_get()
+              joint_errors=[]; errors=[]
+              for j,(n,_,p,q) in f['joints'].items():
+                  actual=rig.matrix_world@rig.pose.bones[n].matrix
+                  joint_errors.append((actual.translation-p).length)
+              for ob,keys in objects.values():
+                  ev=ob.evaluated_get(dg);mesh=ev.to_mesh()
+                  for v,k in zip(mesh.vertices,keys):
+                      errors.append(((ev.matrix_world@v.co)-f['verts'][k][1]).length)
+                  ev.to_mesh_clear()
+              assert len(errors)==542
+              return {'clip':f['clip'],'frame':f['frame'],'max_vertex_error_m':max(errors),'rms_vertex_error_m':math.sqrt(sum(e*e for e in errors)/len(errors)),'max_joint_error_m':max(joint_errors)}
+          qa=[]
+          for f in frames:
+              assert set(f['verts'])==set(rest['verts']) and f['faces']==rest['faces']
+              set_pose(f);qa.append(compare(f))
+          report={'source_run':49157552508,'capture_sha256':hashlib.sha256(source.read_bytes()).hexdigest(),'joint_order':names,'parents':parents,'frames':len(frames),'vertex_samples':len(frames)*542,'max_vertex_error_m':max(q['max_vertex_error_m'] for q in qa),'max_joint_error_m':max(q['max_joint_error_m'] for q in qa),'per_frame':qa,'limitations':['Original low-poly mesh without textures, neutral comparison only','Captured every fifth engine frame: interpolation between captured poses is not validated','Five representative animations, not full engine animation collection','Height corresponds to the captured player, not all player heights','No artistic remodel or Godot patch']}
+          (out/'report.json').write_text(json.dumps(report,indent=2))
+          print(json.dumps(report,indent=2))
+          assert report['max_vertex_error_m']<.0001, 'Blender geometry differs from native engine'
+          assert report['max_joint_error_m']<.0001
+          # Make editable actions with the actual sampled engine frames.
+          scene=bpy.context.scene;scene.render.fps=100
+          groups={}
+          for f in frames[1:]:groups.setdefault(f['clip'],[]).append(f)
+          actions=[]
+          for clip,ff in groups.items():
+              a=bpy.data.actions.new(clip);a.use_fake_user=True
+              rig.animation_data.action=a
+              previous={}
+              for f in ff:
+                  set_pose(f);t=f['frame']+1
+                  rig.keyframe_insert(data_path='location',frame=t,group='Root motion')
+                  for n in names:
+                      b=rig.pose.bones[n]
+                      q=b.rotation_quaternion.copy()
+                      if n in previous and q.dot(previous[n])<0:q.negate()
+                      b.rotation_quaternion=q;previous[n]=q.copy()
+                      for channel in ('location','rotation_quaternion','scale'):b.keyframe_insert(data_path=channel,frame=t,group=n)
+              for fc in a.fcurves:
+                  for kp in fc.keyframe_points:kp.interpolation='LINEAR'
+              actions.append(a);rig.animation_data.action=None
+          # Independently replay the keyed actions at each captured frame.
+          replay=[]
+          for a in actions:
+              rig.animation_data.action=a
+              for f in groups[a.name]:
+                  scene.frame_set(f['frame']+1);bpy.context.view_layer.update()
+                  replay.append(compare(f))
+              rig.animation_data.action=None
+          report['max_action_replay_error_m']=max(q['max_vertex_error_m'] for q in replay)
+          (out/'report.json').write_text(json.dumps(report,indent=2))
+          assert report['max_action_replay_error_m']<.0001
+          for a in actions:
+              track=rig.animation_data.nla_tracks.new();track.name=a.name
+              track.strips.new(a.name,1,a);track.mute=True
+          scene.frame_set(1);set_pose(rest)
+          bpy.ops.object.select_all(action='DESELECT');rig.select_set(True)
+          for ob,keys in objects.values():ob.select_set(True)
+          bpy.context.view_layer.objects.active=rig
+          bpy.ops.wm.save_as_mainfile(filepath=str(out/'native-rig-master.blend'))
+          for track in rig.animation_data.nla_tracks:track.mute=False
+          bpy.ops.export_scene.gltf(filepath=str(out/'native-rig.glb'),export_format='GLB',use_selection=True,export_animations=True,export_nla_strips=True)
+          for track in rig.animation_data.nla_tracks:track.mute=True
+          raw=(out/'native-rig.glb').read_bytes()
+          n=struct.unpack_from('<I',raw,12)[0];j=json.loads(raw[20:20+n])
+          report['glb_joint_names']=sorted({j['nodes'][i]['name'] for s in j.get('skins',[]) for i in s['joints']})
+          report['glb_animations']=[a.get('name') for a in j.get('animations',[])]
+          report['glb_names_match']=set(names)==set(report['glb_joint_names']) and set(groups)==set(report['glb_animations'])
+          (out/'report.json').write_text(json.dumps(report,indent=2))
+          # Render the independently captured mesh next to the reconstructed rig.
+          ref={}
+          for g,(ob,keys) in objects.items():
+              mesh=ob.data.copy()
+              o=bpy.data.objects.new('Engine reference %02d'%g,mesh);bpy.context.collection.objects.link(o);ref[g]=(o,keys)
+          scene.render.engine='CYCLES';scene.cycles.device='CPU';scene.cycles.samples=48;scene.cycles.use_denoising=False
+          scene.render.resolution_x=1100;scene.render.resolution_y=840;scene.render.resolution_percentage=100
+          scene.world=bpy.data.worlds.new('Review');scene.world.use_nodes=True
+          scene.world.node_tree.nodes['Background'].inputs[0].default_value=(.15,.15,.15,1)
+          scene.world.node_tree.nodes['Background'].inputs[1].default_value=.5
+          def aim(o,p):o.rotation_euler=(p-o.location).to_track_quat('-Z','Y').to_euler()
+          for name,loc,power,size in [('Key',(-2,-3,3),450,2),('Fill',(2,-2,2),200,2.5),('Rim',(1,2,3),240,1.6)]:
+              d=bpy.data.lights.new(name,'AREA');d.energy=power;d.size=size
+              o=bpy.data.objects.new(name,d);scene.collection.objects.link(o);o.location=loc;aim(o,Vector((0,0,.9)))
+          cam=bpy.data.objects.new('Review',bpy.data.cameras.new('Review'));scene.collection.objects.link(cam);scene.camera=cam
+          cam.data.type='ORTHO';cam.data.ortho_scale=3.25
+          # Same front-facing camera, translations only, raw reference on left.
+          selected=[rest]+[ff[len(ff)//2] for ff in groups.values()]
+          for i,f in enumerate(selected):
+              set_pose(f)
+              pts=[v[1] for v in f['verts'].values()]
+              lo=Vector(tuple(min(v[k] for v in pts) for k in range(3)))
+              hi=Vector(tuple(max(v[k] for v in pts) for k in range(3)))
+              center=(lo+hi)*.5
+              rig.location+=Vector((.75,0,0))-Vector((center.x,center.y,0))
+              for o,keys in ref.values():
+                  for v,k in zip(o.data.vertices,keys):v.co=f['verts'][k][1]-Vector((center.x+.75,center.y,0))
+                  o.data.update()
+              bpy.context.view_layer.update()
+              target=Vector((0,0,center.z))
+              cam.location=target+Vector((0,-5,.15));aim(cam,target)
+              scene.render.filepath=str(out/('%02d-'%i+f['clip'].replace('/','-')+'.png'));bpy.ops.render.render(write_still=True)
+          assert report['glb_names_match'], 'Exported clip or joint names differ'
+          PY
+          python3 -m py_compile /tmp/reconstruct.py
+          blender --background --python-exit-code 1 --python /tmp/reconstruct.py
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: horizon-native-rig-reconstruction
+          path: native-rig-review/
+          retention-days: 14
