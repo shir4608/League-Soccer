@@ -1,0 +1,522 @@
+name: Horizon Character Remodel 04
+on:
+  push:
+    branches: [horizon-blender-lab]
+    paths: ['.github/workflows/horizon-remodel-04.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  remodel:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Blender
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y blender python3-numpy
+      - name: Acquire anatomical reference assets
+        run: |
+          mkdir -p /tmp/horizon-mh remodel-04-output
+          curl -fL --retry 2 --max-time 90 https://raw.githubusercontent.com/makehumancommunity/makehuman/master/makehuman/data/3dobjs/base.obj -o /tmp/horizon-mh/base.obj
+          curl -fL --retry 2 --max-time 90 https://raw.githubusercontent.com/makehumancommunity/makehuman/master/makehuman/data/targets/macrodetails/african-male-young.target -o /tmp/horizon-mh/young.target
+          curl -fL --retry 1 --connect-timeout 15 --max-time 75 https://download.tuxfamily.org/makehuman/assets/1.2/base/skins/textures/young_darkskinned_male_diffuse.png -o /tmp/horizon-mh/skin.png || curl -fL --retry 1 --connect-timeout 15 --max-time 75 https://download.tuxfamily.org/makehuman/assets/1.1/base/skins/textures/young_darkskinned_male_diffuse.png -o /tmp/horizon-mh/skin.png
+      - name: Remodel and render
+        run: |
+          cat >/tmp/horizon_remodel.py <<'PY'
+          import bpy, bmesh, math, json, struct, hashlib, random
+          from mathutils import Vector
+          from pathlib import Path
+          root=Path.cwd()
+          out=root/'remodel-04-output'
+          source=root/'horizon_art_lab/input/sculpt_body.glb'
+          asset=Path('/tmp/horizon-mh')
+          def read_glb(p):
+              b=p.read_bytes()
+              n,=struct.unpack_from('<I',b,12)
+              return json.loads(b[20:20+n])
+          def signature(p):
+              j=read_glb(p)
+              return {'joints':[[j['nodes'][i].get('name') for i in s['joints']] for s in j.get('skins',[])], 'actions':sorted(a['name'] for a in j.get('animations',[]))}
+          bpy.ops.wm.read_factory_settings(use_empty=True)
+          bpy.ops.import_scene.gltf(filepath=str(source))
+          body=bpy.data.objects['OriginalFullbody']
+          rig=next(o for o in bpy.context.scene.objects if o.type=='ARMATURE')
+          rig.data.pose_position='REST'
+          bpy.context.view_layer.update()
+          skin_slot=next(i for i,m in enumerate(body.data.materials) if m.name=='skin_head')
+          ids={i for p in body.data.polygons if p.material_index==skin_slot for i in p.vertices}
+          old=[body.data.vertices[i].co.copy() for i in ids]
+          # Recover the actual shared shirt/head seam BEFORE deleting the old head.
+          # The GLB has split material vertices, so use spatial matching rather than indices.
+          from mathutils.kdtree import KDTree
+          kit_ids={i for p in body.data.polygons if body.data.materials[p.material_index].name=='kit' for i in p.vertices}
+          kd=KDTree(len(kit_ids))
+          for i in kit_ids: kd.insert(body.data.vertices[i].co,i)
+          kd.balance()
+          seam={}
+          for i in ids:
+              v=body.data.vertices[i]
+              co,ki,d=kd.find(v.co)
+              if d<.00015:
+                  seam[tuple(round(x,5) for x in co)]=co.copy()
+          ring=list(seam.values())
+          assert len(ring)>=6,'Neckline seam not recovered'
+          rc=sum(ring,Vector())/len(ring)
+          ring.sort(key=lambda v:math.atan2(v.y-rc.y,v.x-rc.x))
+          print('Recovered neckline:',[list(v) for v in ring])
+          def ring_at(theta):
+              d=Vector((math.cos(theta),math.sin(theta)))
+              for p,q in zip(ring,ring[1:]+ring[:1]):
+                  a2=Vector((p.x-rc.x,p.y-rc.y))
+                  e=Vector((q.x-p.x,q.y-p.y))
+                  den=d.x*e.y-d.y*e.x
+                  if abs(den)<1e-9: continue
+                  t=(a2.x*e.y-a2.y*e.x)/den
+                  u=(a2.x*d.y-a2.y*d.x)/den
+                  if t>=0 and -.0001<=u<=1.0001: return p.lerp(q,max(0,min(1,u)))
+              return min(ring,key=lambda v:abs(math.atan2(math.sin(math.atan2(v.y-rc.y,v.x-rc.x)-theta),math.cos(math.atan2(v.y-rc.y,v.x-rc.x)-theta)))).copy()
+          # Preserve the original authored shoe color and normal detail.
+          original_mats={m.name:m for m in body.data.materials}
+          def image_input(m,slot):
+              p=next(n for n in m.node_tree.nodes if n.type=='BSDF_PRINCIPLED')
+              sock=p.inputs[slot]
+              if not sock.is_linked: return None
+              node=sock.links[0].from_node
+              if node.type=='NORMAL_MAP':
+                  node=node.inputs['Color'].links[0].from_node if node.inputs['Color'].is_linked else node
+              return node.image if node.type=='TEX_IMAGE' else None
+
+          lo=Vector(tuple(min(v[i] for v in old) for i in range(3)))
+          hi=Vector(tuple(max(v[i] for v in old) for i in range(3)))
+          assert (hi-lo).z>0.15, 'Unexpected mesh axis/scale'
+          # Parse source topology and its UVs; use actual anatomy rather than improvised face primitives.
+          pos=[]; uv=[]; faces=[]; group=''; eyes={}
+          for line in (asset/'base.obj').read_text().splitlines():
+              s=line.split()
+              if not s: continue
+              if s[0]=='v': pos.append(Vector(map(float,s[1:4])))
+              elif s[0]=='vt': uv.append(tuple(map(float,s[1:3])))
+              elif s[0]=='g': group=s[1]
+              elif s[0]=='f' and (group=='body' or group in ('helper-l-eye','helper-r-eye')):
+                  f=[tuple(int(x)-1 for x in q.split('/')[:2]) for q in s[1:]]
+                  if group=='body':
+                      if all(pos[i].y>5.92 for i,t in f): faces.append(f)
+                  else: eyes.setdefault(group,set()).update(i for i,t in f)
+          for line in (asset/'young.target').read_text().splitlines():
+              s=line.split()
+              if len(s)==4 and s[0].isdigit(): pos[int(s[0])]+=Vector(map(float,s[1:]))
+          assert len(faces)>1000
+          used=sorted({i for f in faces for i,t in f})
+          a=Vector(tuple(min(pos[j][i] for j in used) for i in range(3)))
+          b=Vector(tuple(max(pos[j][i] for j in used) for i in range(3)))
+          def fit(v):
+              q=(v-a)
+              q=Vector(tuple(q[i]/(b[i]-a[i]) for i in range(3)))
+              # MakeHuman +Z faces forward; imported glTF faces -Y.
+              # Extend the existing anatomical neck into the shirt instead of leaving an exposed cut edge.
+              v=Vector((lo.x+q.x*(hi.x-lo.x),hi.y-q.z*(hi.y-lo.y),lo.z+q.y*(hi.z-lo.z)))
+              # Keep the face shape; make the neck follow the shirt rather than
+              # stretching it toward the front of the face bounding box.
+              v.z+=.014*min(1,q.y/.42)
+              return v
+          def mat(name,color,roughness):
+              m=bpy.data.materials.new(name); m.use_nodes=True
+              p=m.node_tree.nodes.get('Principled BSDF')
+              p.inputs['Base Color'].default_value=(*color,1)
+              p.inputs['Roughness'].default_value=roughness
+              p.inputs['Specular IOR Level'].default_value=.25
+              m.diffuse_color=(*color,1)
+              return m
+          skin=mat('Horizon skin - warm matte',(.29,.145,.085),.60)
+          face=mat('Horizon face - anatomical painted skin',(.29,.145,.085),.62)
+          tex=face.node_tree.nodes.new('ShaderNodeTexImage')
+          tex.image=bpy.data.images.load(str(asset/'skin.png'))
+          tex.image.pack()
+          face.node_tree.links.new(tex.outputs['Color'],face.node_tree.nodes['Principled BSDF'].inputs['Base Color'])
+          # Calibrated warm skin tone for the limbs. Texture pixels are not copied
+          # directly into linear BSDF color (that caused a pale body in v01).
+          c=(.255,.127,.076)
+          skin.node_tree.nodes['Principled BSDF'].inputs['Base Color'].default_value=(*c,1)
+          skin.diffuse_color=(*c,1)
+          hair=mat('Horizon dark natural cropped hair',(.008,.0048,.0035),.91)
+          jersey=mat('Horizon deep petrol kit',(.023,.105,.29),.79)
+          socks=mat('Horizon navy socks',(.018,.033,.06),.82)
+          shorts=mat('Horizon navy shorts',(.014,.023,.046),.82)
+          boot=mat('Horizon charcoal boots',(.025,.028,.032),.55)
+          sole=mat('Horizon boot sole',(.012,.015,.018),.9)
+          def copy_image(m,src,slot='Base Color',strength=.45):
+              im=image_input(src,slot)
+              if not im: return
+              tex=m.node_tree.nodes.new('ShaderNodeTexImage'); tex.image=im
+              im.pack()
+              p=m.node_tree.nodes.get('Principled BSDF')
+              if slot=='Normal':
+                  tex.image.colorspace_settings.name='Non-Color'
+                  nm=m.node_tree.nodes.new('ShaderNodeNormalMap')
+                  nm.inputs['Strength'].default_value=strength
+                  m.node_tree.links.new(tex.outputs['Color'],nm.inputs['Color'])
+                  m.node_tree.links.new(nm.outputs['Normal'],p.inputs['Normal'])
+              else: m.node_tree.links.new(tex.outputs['Color'],p.inputs[slot])
+          copy_image(boot,original_mats['shoe'])
+          copy_image(sole,original_mats['sole'])
+          for m in (jersey,shorts,socks): copy_image(m,original_mats['kit'],'Normal',.35)
+          # Keep separate arm/knee normals; geometry and UVs already exist.
+          arm_skin=skin.copy(); arm_skin.name='Horizon arm skin'
+          knee_skin=skin.copy(); knee_skin.name='Horizon knee skin'
+          copy_image(arm_skin,original_mats['skin_arm'],'Normal',.45)
+          copy_image(knee_skin,original_mats['skin_knee'],'Normal',.45)
+          # Replace original head faces only; preserve all existing body weights and UVs.
+          bm=bmesh.new(); bm.from_mesh(body.data)
+          bmesh.ops.delete(bm,geom=[f for f in bm.faces if f.material_index==skin_slot],context='FACES')
+          # Imported source has split triangle vertices. Weld matching positions to
+          # restore continuity; retain UV loops and skin deformation data.
+          deform=bm.verts.layers.deform.verify()
+          bmesh.ops.remove_doubles(bm,verts=list(bm.verts),dist=0.00008)
+          for v in bm.verts:
+              d=v[deform]
+              s=sum(d.values())
+              if s>1e-8:
+                  for k in list(d.keys()): d[k]=d[k]/s
+          bmesh.ops.recalc_face_normals(bm,faces=list(bm.faces))
+          bm.to_mesh(body.data); bm.free(); body.data.update()
+          for i,m in enumerate(list(body.data.materials)):
+              if m.name=='skin_arm': body.data.materials[i]=arm_skin
+              elif m.name=='skin_knee': body.data.materials[i]=knee_skin
+              elif m.name.startswith('skin'): body.data.materials[i]=skin
+              elif m.name=='kit': body.data.materials[i]=jersey
+              elif m.name=='shoe': body.data.materials[i]=boot
+              elif m.name=='sole': body.data.materials[i]=sole
+          body.data.materials.append(shorts); sh=len(body.data.materials)-1
+          body.data.materials.append(socks); so=len(body.data.materials)-1
+          for p in body.data.polygons:
+              p.use_smooth=True
+              if body.data.materials[p.material_index]==jersey:
+                  z=sum(body.data.vertices[i].co.z for i in p.vertices)/len(p.vertices)
+                  if z<.61: p.material_index=so
+                  elif z<1.0: p.material_index=sh
+          # One smoothing subdivision, applied before export so Godot gets real geometry.
+          # Keep the original armature modifier and interpolate original weights.
+          bpy.ops.object.select_all(action='DESELECT')
+          body.select_set(True); bpy.context.view_layer.objects.active=body
+          sub=body.modifiers.new('Continuous athletic silhouette','SUBSURF')
+          sub.subdivision_type='CATMULL_CLARK'; sub.levels=1; sub.render_levels=1
+          bpy.ops.object.modifier_move_up(modifier=sub.name)
+          # Preserve morph targets: do not bake topology-changing modifiers on meshes with keys.
+          # Keep smoothing for Blender preview only in this case.
+          has_shape_keys=body.data.shape_keys is not None
+          if not has_shape_keys:
+              bpy.ops.object.modifier_apply(modifier=sub.name)
+          else:
+              print('Shape keys present: subdivision retained for preview, not baked into GLB')
+          body.data.update()
+          # Add restrained cloth folds to the torso and shorts; leave shared skin seams intact.
+          v_mats=[set() for _ in body.data.vertices]
+          for p in body.data.polygons:
+              for vi in p.vertices: v_mats[vi].add(p.material_index)
+          cloth={i for i,m in enumerate(body.data.materials) if m in (jersey,shorts,socks)}
+          for v in body.data.vertices:
+              x,y,z=v.co
+              if not v_mats[v.index] or not v_mats[v.index].issubset(cloth): continue
+              if abs(x)<.22 and 1.02<z<1.47:
+                  envelope=math.sin(math.pi*(z-1.02)/.45)**2
+                  fold=(.0042*math.sin(58*z+19*x)+.0022*math.sin(89*z-24*x))*envelope
+                  v.co+=v.normal*fold
+              elif .67<z<.96:
+                  envelope=math.sin(math.pi*(z-.67)/.29)**2
+                  v.co+=v.normal*(.003*math.sin(66*z+24*abs(x))*envelope)
+          body.data.update()
+          # Add real, exportable fabric color detail in the existing UV space.
+          import numpy as np
+          n=256
+          gy,gx=np.mgrid[0:n,0:n]
+          rng=np.random.default_rng(82)
+          grain=(.012*np.sin(gx*math.pi/2)*np.cos(gy*math.pi/2)+rng.normal(0,.006,(n,n)))
+          for material in (jersey,shorts,socks):
+              base=material.node_tree.nodes['Principled BSDF'].inputs['Base Color'].default_value[:3]
+              rgb=np.clip(np.asarray(base)[None,None,:]*(1+grain[:,:,None]*3),0,1)
+              pixels=np.ones((n,n,4),dtype=np.float32); pixels[:,:,:3]=rgb
+              img=bpy.data.images.new(material.name+' fabric',width=n,height=n,alpha=False)
+              img.pixels.foreach_set(pixels.ravel()); img.pack()
+              node=material.node_tree.nodes.new('ShaderNodeTexImage'); node.image=img
+              material.node_tree.links.new(node.outputs['Color'],material.node_tree.nodes['Principled BSDF'].inputs['Base Color'])
+          # All replacement head surfaces are bound to the existing neck joint.
+          def bind(obj):
+              obj.parent=body.parent
+              obj.matrix_world=body.matrix_world.copy()
+              vg=obj.vertex_groups.new(name='neck')
+              vg.add(list(range(len(obj.data.vertices))),1,'REPLACE')
+              mod=obj.modifiers.new('Existing player rig','ARMATURE'); mod.object=rig
+          def mesh_from(name,fs,material,offset=0.0):
+              idx=sorted({i for f in fs for i,t in f}); lookup={j:i for i,j in enumerate(idx)}
+              vertices=[fit(pos[j]) for j in idx]
+              if offset:
+                  center=fit((a+b)*.5)
+                  vertices=[v+(v-center).normalized()*offset for v in vertices]
+              me=bpy.data.meshes.new(name)
+              me.from_pydata(vertices,[],[[lookup[i] for i,t in f] for f in fs]); me.update()
+              obj=bpy.data.objects.new(name,me); bpy.context.collection.objects.link(obj); me.materials.append(material)
+              layer=me.uv_layers.new(name='UVMap')
+              for p,f in zip(me.polygons,fs):
+                  p.use_smooth=True
+                  for li,(i,t) in zip(p.loop_indices,f): layer.data[li].uv=uv[t]
+              bind(obj)
+              return obj
+          head=mesh_from('Anatomical head',faces,face)
+          # Correct the lower boundary using the source seam. Identify the actual
+          # open edge of the anatomical neck rather than relying on a guessed Z cut.
+          counts={}
+          for p in head.data.polygons:
+              for e in p.edge_keys:
+                  key=tuple(sorted(e)); counts[key]=counts.get(key,0)+1
+          low=min(v.co.z for v in head.data.vertices)
+          border={i for e,count in counts.items() if count==1 for i in e if head.data.vertices[i].co.z<low+.10}
+          assert len(border)>=5,'Anatomical neck boundary unavailable'
+          # Bridge the actual open neck to the recovered shirt seam, with a small
+          # inward overlap. The original neck vertex group remains rigid.
+          for v in head.data.vertices:
+              x,y,z=v.co
+              k=max(0,min(1,(low+.10-z)/.10))
+              k=k*k*(3-2*k)
+              theta=math.atan2(y-rc.y,x-rc.x)
+              if v.index in border: k=1
+              target=ring_at(theta)
+              target.x=rc.x+(target.x-rc.x)*.97
+              target.y=rc.y+(target.y-rc.y)*.97
+              target.z-=.012
+              if v.index not in border:
+                  target.z+=max(0,z-low)*.90
+              v.co=v.co.lerp(target,k)
+          head.data.update()
+          # Face stylization: raise upper lids slightly and open the lower eye
+          # contour without replacing the identity or scaling the entire head.
+          for name,ix in eyes.items():
+              ep=[fit(pos[i]) for i in ix]
+              e0=Vector(tuple(min(v[k] for v in ep) for k in range(3)))
+              e1=Vector(tuple(max(v[k] for v in ep) for k in range(3)))
+              c=(e0+e1)*.5
+              for v in head.data.vertices:
+                  x,y,z=v.co
+                  if y>c.y+.008: continue
+                  dx=(x-c.x)/.019
+                  dz=(z-c.z)/.013
+                  influence=math.exp(-2.0*(dx*dx+dz*dz))
+                  if z>c.z: v.co.z+=.0022*influence
+                  else: v.co.z-=.0015*influence
+          head.data.update()
+          # Sculpted short textured crop: overlapping low-profile clumps, not a solid cap.
+          # The real anatomical scalp determines the placement and outward direction.
+          def scalp_q(v):
+              return Vector(tuple((v[i]-a[i])/(b[i]-a[i]) for i in range(3)))
+          def scalp(v):
+              q=scalp_q(v)
+              front=max(0,min(1,(q.z-.38)/.52))
+              return q.y>.76+.10*front
+          head.data.materials.append(hair)
+          for p,f in zip(head.data.polygons,faces):
+              if all(scalp(pos[i]) for i,t in f): p.material_index=1
+          tris=[]; areas=[]
+          for f in faces:
+              for k in range(1,len(f)-1):
+                  vs=[pos[f[i][0]] for i in (0,k,k+1)]
+                  if not all(scalp(v) for v in vs): continue
+                  va,vb,vc=map(fit,vs)
+                  ar=(vb-va).cross(vc-va).length*.5
+                  if ar>1e-10: tris.append((va,vb,vc)); areas.append(ar)
+          assert tris,'No anatomical scalp triangles'
+          # Shaped natural coils: a dark close-cut base, with coherent tapered
+          # locks flowing upward/outward. No separate pebble-like spheres.
+          rr=random.Random(721)
+          hv=[]; hf=[]; mids=[]
+          shades=[hair,mat('Hair warm planes',(.013,.008,.005),.88),mat('Hair shadow',(.004,.0025,.002),.92)]
+          hc0=fit((a+b)*.5)
+          samples=[]
+          for va,vb,vc in rr.choices(tris,weights=areas,k=2500):
+              u=math.sqrt(rr.random()); v=rr.random()
+              c=va*(1-u)+vb*(u*(1-v))+vc*(u*v)
+              normal=(vb-va).cross(vc-va).normalized()
+              if normal.dot(c-hc0)<0: normal=-normal
+              samples.append((c,normal))
+          roots=[]
+          for c,normal in samples:
+              spacing=.017 if c.z>hi.z-.055 else .018
+              if all((c-other).length>spacing for other,_ in roots): roots.append((c,normal))
+          for c,normal in roots:
+              top=max(0,min(1,(c.z-(hi.z-.10))/.10))
+              length=rr.uniform(.019,.037)*top+rr.uniform(.003,.008)*(1-top)
+              radius=rr.uniform(.006,.010)*(.55+.45*top)
+              tangent=normal.cross(Vector((0,0,1)))
+              if tangent.length<.01: tangent=normal.cross(Vector((1,0,0)))
+              tangent.normalize(); bitangent=normal.cross(tangent).normalized()
+              angle=rr.uniform(-.65,.65)+(math.pi if c.x<0 else 0)
+              bend=tangent*math.cos(angle)+bitangent*math.sin(angle)
+              curl=normal.cross(bend)
+              offset=len(hv); seg=9; rings=9
+              for row in range(rings):
+                  t=row/(rings-1)
+                  axis=c+normal*(length*t-.003)+bend*(length*.40*t*t)+curl*(length*.08*math.sin(t*math.tau))
+                  r=radius*(.82+.15*math.sin(math.pi*t))*math.sqrt(max(.025,1-((max(0,t-.67)/.34)**2)))
+                  for col in range(seg):
+                      phi=math.tau*col/seg
+                      ridged=r*(1+.13*math.cos(3*phi+t*4.8))
+                      hv.append(axis+(tangent*math.cos(phi)+bitangent*math.sin(phi))*ridged)
+              mi=rr.choices([0,1,2],[.87,.04,.09])[0]
+              for row in range(rings-1):
+                  for k in range(seg):
+                      n=(k+1)%seg; i=offset+row*seg
+                      hf.append((i+k,i+n,i+seg+n,i+seg+k)); mids.append(mi)
+              hf.append(tuple(offset+k for k in reversed(range(seg)))); mids.append(mi)
+              hf.append(tuple(offset+(rings-1)*seg+k for k in range(seg))); mids.append(mi)
+          hm=bpy.data.meshes.new('Sculpted tapered coils'); hm.from_pydata(hv,[],hf); hm.update()
+          ho=bpy.data.objects.new('Natural textured coils',hm); bpy.context.collection.objects.link(ho)
+          for m in shades: hm.materials.append(m)
+          for p,mi in zip(hm.polygons,mids): p.material_index=mi; p.use_smooth=True
+          bind(ho)
+          # Eyebrows as thin sculpted ribbons projected onto the actual forehead,
+          # rather than floating geometry; slight natural asymmetry.
+          from mathutils.bvhtree import BVHTree
+          bvh=BVHTree.FromPolygons([v.co.copy() for v in head.data.vertices],[list(p.vertices) for p in head.data.polygons])
+          browmat=mat('Soft dark eyebrows',(.017,.009,.005),.91)
+          for side,name in enumerate(sorted(eyes)):
+              ep=[fit(pos[i]) for i in eyes[name]]
+              e0=Vector(tuple(min(v[k] for v in ep) for k in range(3)))
+              e1=Vector(tuple(max(v[k] for v in ep) for k in range(3)))
+              c=(e0+e1)*.5; direction=1 if c.x>0 else -1
+              vs=[]; fs=[]
+              for k in range(15):
+                  t=k/14
+                  x=c.x+direction*((t-.5)*.033)
+                  z=c.z+.017+.0028*math.sin(math.pi*t)-.0015*t+side*.0007
+                  thickness=.0015+.0048*math.sin(math.pi*t)**.65
+                  hits=[]
+                  for zz in (z-thickness*.5,z+thickness*.5):
+                      hit,n,_,_=bvh.ray_cast(Vector((x,-2,zz)),Vector((0,1,0)),4)
+                      if hit is not None:
+                          if n.y>0: n=-n
+                          hits.append(hit+n*.0006)
+                  if len(hits)!=2: continue
+                  vs.extend(hits)
+                  if len(vs)>=4:
+                      i=len(vs)-4; fs.append((i,i+1,i+3,i+2))
+              if fs:
+                  me=bpy.data.meshes.new('Projected brow'); me.from_pydata(vs,[],fs); me.update()
+                  ob=bpy.data.objects.new('Natural eyebrow '+str(side),me); bpy.context.collection.objects.link(ob)
+                  me.materials.append(browmat); bind(ob)
+          white=mat('Eye whites',(.57,.50,.43),.35)
+          iris=mat('Brown iris',(.040,.020,.010),.35)
+          pupil=mat('Pupil',(.008,.006,.005),.24)
+          for name,ix in eyes.items():
+              ep=[fit(pos[i]) for i in ix]
+              e0=Vector(tuple(min(v[k] for v in ep) for k in range(3)))
+              e1=Vector(tuple(max(v[k] for v in ep) for k in range(3)))
+              c=(e0+e1)*.5; r=(e1-e0)*.5
+              if min(r)<.001: continue
+              # Make ellipsoid in mesh-local coordinates; all transforms baked before binding.
+              def sphere(name,c,r,m):
+                  bpy.ops.mesh.primitive_uv_sphere_add(segments=24,ring_count=12)
+                  o=bpy.context.object; o.name=name
+                  for v in o.data.vertices: v.co=Vector(tuple(v.co[k]*r[k]+c[k] for k in range(3)))
+                  o.data.materials.append(m)
+                  for p in o.data.polygons: p.use_smooth=True
+                  bind(o)
+              sphere(name,c,r,white)
+              front=c-Vector((0,r.y*.94,0))
+              sphere(name+' iris',front,Vector((r.x*.58,r.y*.085,r.z*.58)),iris)
+              sphere(name+' pupil',front-Vector((0,r.y*.075,0)),Vector((r.x*.25,r.y*.045,r.z*.25)),pupil)
+          # Add a sewn collar directly on the recovered neckline, attached to
+          # the original rig with source neck and torso weight interpolation.
+          collar=mat('Horizon navy ribbed collar',(.014,.027,.065),.83)
+          cv=[]; cf=[]
+          N=64
+          for i in range(N):
+              p=ring_at(i*math.tau/N)
+              radial=Vector((p.x-rc.x,p.y-rc.y,0))
+              if radial.length>.0001: radial.normalize()
+              cv.extend([p+radial*.001+Vector((0,0,.0015)),p+radial*.012-Vector((0,0,.010))])
+          for i in range(N):
+              j=(i+1)%N
+              cf.append((2*i,2*j,2*j+1,2*i+1))
+          cm=bpy.data.meshes.new('Neckline ribbing'); cm.from_pydata(cv,[],cf); cm.update()
+          co=bpy.data.objects.new('Sewn neckline ribbing',cm); bpy.context.collection.objects.link(co)
+          cm.materials.append(collar); bind(co)
+          for p in cm.polygons: p.use_smooth=True
+          # Transfer neckline weights from the current torso mesh, rather than
+          # locking the collar to the head during animated neck turns.
+          co.vertex_groups.clear()
+          for g in body.vertex_groups: co.vertex_groups.new(name=g.name)
+          dat=co.modifiers.new('Collar weights from torso','DATA_TRANSFER')
+          dat.object=body; dat.use_vert_data=True; dat.data_types_verts={'VGROUP_WEIGHTS'}
+          dat.vert_mapping='POLYINTERP_NEAREST'
+          bpy.ops.object.select_all(action='DESELECT')
+          co.select_set(True); bpy.context.view_layer.objects.active=co
+          bpy.ops.object.modifier_apply(modifier=dat.name)
+          # Normalize actual transferred weights and provide a fallback for any vertex missed.
+          for v in co.data.vertices:
+              weights=[(g.group,g.weight) for g in v.groups if g.weight>0]
+              total=sum(w for _,w in weights)
+              if total>1e-8:
+                  for idx,w in weights: co.vertex_groups[idx].add([v.index],w/total,'REPLACE')
+              else: co.vertex_groups['neck'].add([v.index],1,'REPLACE')
+          # Save/export without cameras or lights; retain source animation clips.
+          rig.data.pose_position='POSE'
+          bpy.context.view_layer.update()
+          bpy.ops.wm.save_as_mainfile(filepath=str(out/'remodel-04.blend'))
+          # The editable master keeps legacy morphs. The visual QA GLB bakes
+          # subdivision and intentionally omits obsolete body shape keys.
+          bpy.ops.object.select_all(action='DESELECT')
+          body.select_set(True); bpy.context.view_layer.objects.active=body
+          if body.data.shape_keys:
+              body.shape_key_clear()
+          if 'Continuous athletic silhouette' in body.modifiers:
+              bpy.ops.object.modifier_apply(modifier='Continuous athletic silhouette')
+          bpy.ops.export_scene.gltf(filepath=str(out/'remodel-04.glb'),export_format='GLB',export_animations=True)
+          src=signature(source); dst=signature(out/'remodel-04.glb')
+          report={'source':src,'export':dst,'joint_names_match':all(set(x)==set(src['joints'][0]) for x in dst['joints']) and bool(dst['joints']),'animation_names_match':src['actions']==dst['actions'],'neckline_points':len(ring),'neck_boundary_vertices':len(border),'source_sha256':hashlib.sha256(source.read_bytes()).hexdigest(),'head_faces':len(faces),'subdivision_baked':True,'legacy_morphs_in_blend_only':True,'body_vertices':len(body.data.vertices),'body_faces':len(body.data.polygons),'hair_faces':len(hm.polygons),'limitations':['first look-development prototype','13-bone test rig, not original 36-bone engine rig','body welded and subdivided, original weight fields interpolated; not a completely new anatomy','seam-fitted neck, collar weight transfer, rounded hair masses, eye and brow refinements; visual review required','hands remain low detail; new hand topology requires a separate controlled pass','legacy body morphs are retained only in the editable master']}
+          (out/'report.json').write_text(json.dumps(report,indent=2))
+          print(json.dumps(report,indent=2))
+          # Render on rest pose for anatomy inspection and idle for animation preview.
+          scene=bpy.context.scene
+          scene.render.engine='CYCLES'; scene.cycles.device='CPU'; scene.cycles.samples=96
+          scene.cycles.use_denoising=False
+          scene.render.resolution_x=900; scene.render.resolution_y=1100
+          scene.render.resolution_percentage=100
+          scene.world=bpy.data.worlds.new('Studio world'); scene.world.use_nodes=True
+          scene.world.node_tree.nodes['Background'].inputs[0].default_value=(.10,.13,.18,1)
+          scene.world.node_tree.nodes['Background'].inputs[1].default_value=.45
+          def aim(o,p): o.rotation_euler=(p-o.location).to_track_quat('-Z','Y').to_euler()
+          center=body.matrix_world @ Vector((0,0,.96))
+          hc=body.matrix_world @ ((lo+hi)*.5)
+          def area(name,loc,power,size):
+              d=bpy.data.lights.new(name,'AREA'); d.energy=power; d.shape='DISK'; d.size=size
+              o=bpy.data.objects.new(name,d); scene.collection.objects.link(o); o.location=loc; aim(o,hc)
+          area('Soft key',(-2,-3,3.3),450,2)
+          area('Fill',(2,-2,1.8),180,2.5)
+          area('Rim',(1,2,2.8),380,1.5)
+          cam=bpy.data.objects.new('Review',bpy.data.cameras.new('Review')); scene.collection.objects.link(cam); scene.camera=cam
+          cam.data.type='ORTHO'
+          rig.data.pose_position='REST'; bpy.context.view_layer.update()
+          def render(name,target,angle,scale):
+              t=math.radians(angle)
+              cam.location=target+Vector((math.sin(t)*4,-math.cos(t)*4,.10))
+              aim(cam,target); cam.data.ortho_scale=scale
+              scene.render.filepath=str(out/(name+'.png')); bpy.ops.render.render(write_still=True)
+          render('full-front',center,0,2.1)
+          render('full-three-quarter',center,35,2.1)
+          render('head-front',hc,0,.41)
+          render('head-three-quarter',hc,40,.41)
+          render('head-profile',hc,90,.41)
+          rig.data.pose_position='POSE'
+          scene.frame_set(10); bpy.context.view_layer.update()
+          render('pose-check',center,35,2.1)
+          assert report['joint_names_match'] and report['animation_names_match'], 'Export signature mismatch; do not install'
+          PY
+          blender --background --python-exit-code 1 --python /tmp/horizon_remodel.py
+      - name: Upload art review
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: horizon-remodel-04-review
+          path: remodel-04-output/
+          if-no-files-found: warn
+          retention-days: 7
