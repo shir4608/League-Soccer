@@ -46,7 +46,7 @@ jobs:
         with:
           path: labs/embedded-core/project/bin/libembedded_probe.so
           key: embedded-probe-arm64-ndk27-godotcpp43-v1-${{ hashFiles('labs/embedded-core/SConstruct', 'labs/embedded-core/src/**') }}
-      - name: Reuse previously compiled probe if sources are unchanged
+      - name: Check whether compiled probe sources are unchanged
         id: reuse
         run: |
           if git diff --quiet 15201c82dff538b99ea9245619dd753de26d7371 HEAD -- labs/embedded-core/SConstruct labs/embedded-core/src; then
@@ -56,92 +56,24 @@ jobs:
           fi
       - uses: actions/download-artifact@v4
         if: steps.reuse.outputs.same == 'true'
+        continue-on-error: true
         with:
           name: embedded-core-native-binaries
           path: reused-native
           github-token: ${{ github.token }}
           run-id: 49079256988
-      - name: Restore verified probe binary
+      - name: Restore compiled probe when available
         if: steps.reuse.outputs.same == 'true'
         run: |
           set -euo pipefail
-          probe="$(find reused-native -type f -name libembedded_probe.so -print -quit)"
-          test -n "$probe"
-          readelf -h "$probe" | grep AArch64
-          readelf --wide --dyn-syms "$probe" | grep -E '[[:space:]]embedded_probe_init        run: |
-          set -euxo pipefail
-          core="$(find native-artifact -type f -name libmain.so -print -quit)"
-          test -n "$core"
-          cp "$core" labs/embedded-core/project/bin/libfootball_core.so
-          cd labs/embedded-core
-          test -x "$ANDROID_NDK_ROOT/toolchains/llvm/prebuilt/linux-x86_64/bin/clang++"
-          # Godot-cpp 4.3 otherwise overrides ANDROID_NDK_ROOT with its old SDK default.
-          if [ ! -s project/bin/libembedded_probe.so ]; then
-            scons ANDROID_HOME= platform=android arch=arm64 target=template_debug android_api_level=28 -j 4 project/bin/libembedded_probe.so 2>&1 | tee build.log
+          if [ -d reused-native ]; then
+            probe="$(find reused-native -type f -name libembedded_probe.so -print -quit)"
+            if [ -n "$probe" ]; then
+              readelf -h "$probe" | grep AArch64
+              readelf --wide --dyn-syms "$probe" | grep -E '[[:space:]]embedded_probe_init$'
+              cp "$probe" labs/embedded-core/project/bin/libembedded_probe.so
+            fi
           fi
-          ls -lah project/bin
-          test -f project/bin/libembedded_probe.so
-          # Android-only extension: Linux editor may log missing host library; do not load it.
-          readelf -h project/bin/libembedded_probe.so | tee extension-elf.txt
-          readelf -d project/bin/libfootball_core.so | tee core-dependencies.txt
-          readelf -lW project/bin/libfootball_core.so | tee core-segments.txt
-          readelf -Ws project/bin/libfootball_core.so | grep -E ' (SDL_main|soccerhype_snapshot|JNI_OnLoad)$'
-      - name: Preserve compiled Android libraries before export
-        uses: actions/upload-artifact@v4
-        with:
-          name: embedded-core-native-binaries
-          path: |
-            labs/embedded-core/project/bin/libembedded_probe.so
-            labs/embedded-core/project/bin/libfootball_core.so
-          if-no-files-found: error
-      - name: Export Godot APK
-        run: |
-          set -euxo pipefail
-          mkdir -p "$HOME/.config/godot" "$HOME/.android"
-          keytool -genkeypair -keystore "$HOME/.android/debug.keystore" -storepass android -keypass android -alias androiddebugkey -dname "CN=Horizon Embedded Lab" -keyalg RSA -keysize 2048 -validity 10000 -noprompt
-          java_dir="$(dirname "$(dirname "$(readlink -f "$(command -v javac)")")")"
-          printf '[gd_resource type="EditorSettings" format=3]\n\n[resource]\nexport/android/android_sdk_path = "%s"\nexport/android/java_sdk_path = "%s"\nexport/android/debug_keystore = "%s"\n' "$ANDROID_HOME" "$java_dir" "$HOME/.android/debug.keystore" > "$HOME/.config/godot/editor_settings-4.6.tres"
-          export GODOT_ANDROID_KEYSTORE_DEBUG_PATH="$HOME/.android/debug.keystore"
-          export GODOT_ANDROID_KEYSTORE_DEBUG_USER=androiddebugkey
-          export GODOT_ANDROID_KEYSTORE_DEBUG_PASSWORD=android
-          cd labs/embedded-core
-          godot=Godot_v4.6-stable_linux.x86_64
-          # Import with the extension descriptor temporarily absent: editor must not load ARM code.
-          mv project/bin/probe.gdextension probe.gdextension.staged
-          trap 'mv -f probe.gdextension.staged project/bin/probe.gdextension 2>/dev/null || true' EXIT
-          "$godot" --headless --path project --editor --import --quit 2>&1 | tee import.log
-          mv probe.gdextension.staged project/bin/probe.gdextension
-          trap - EXIT
-          # Register the Android-only descriptor for the exporter (no Linux library needed).
-          mkdir -p project/.godot
-          printf 'res://bin/probe.gdextension\n' > project/.godot/extension_list.cfg
-          "$godot" --headless --verbose --path project --export-debug Android "$PWD/Horizon-Embedded-Core-0.1.apk" 2>&1 | tee export.log
-          test -s Horizon-Embedded-Core-0.1.apk
-          python3 - <<'PY'
-          from zipfile import ZipFile
-          with ZipFile("Horizon-Embedded-Core-0.1.apk") as z:
-              for path in ("lib/arm64-v8a/libembedded_probe.so","lib/arm64-v8a/libfootball_core.so"):
-                  assert path in z.namelist(), path
-              assert z.testzip() is None
-              print("Both native libraries packaged; APK bytes verified")
-          PY
-          "$ANDROID_HOME/build-tools/35.0.1/apksigner" verify --verbose Horizon-Embedded-Core-0.1.apk
-      - uses: actions/upload-artifact@v4
-        with:
-          name: Horizon-Embedded-Core-0.1-APK
-          path: labs/embedded-core/Horizon-Embedded-Core-0.1.apk
-          if-no-files-found: error
-      - uses: actions/upload-artifact@v4
-        if: always()
-        with:
-          name: embedded-core-diagnostics
-          path: |
-            labs/embedded-core/*.log
-            labs/embedded-core/*-elf.txt
-            labs/embedded-core/core-*.txt
-          if-no-files-found: warn
-
-          cp "$probe" labs/embedded-core/project/bin/libembedded_probe.so
       - name: Build GDExtension and reuse original native library
         run: |
           set -euxo pipefail
