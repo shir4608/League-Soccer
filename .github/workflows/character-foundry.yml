@@ -26,6 +26,13 @@ jobs:
           test "$(git hash-object assets/clips.glb)" = 7b5c56487eed09f35b96c61bd131c889b0ad163d
           curl -fL "$base/LICENSE" -o assets/UPSTREAM-LICENSE.txt
           curl -fL "$base/THIRD_PARTY_NOTICES.md" -o assets/THIRD_PARTY_NOTICES.md
+      - name: Normalize skin bind space before import
+        run: |
+          set -euxo pipefail
+          python3 -m pip install --break-system-packages numpy
+          cd labs/character-foundry
+          python3 normalize_skin.py project/assets/player.glb project/assets/player_normalized.glb | tee normalize.log
+          rm project/assets/player.glb
       - name: Install Godot
         run: |
           set -euxo pipefail
@@ -41,6 +48,21 @@ jobs:
           Godot_v4.6-stable_linux.x86_64 --headless --path . --quit-after 120 -- --smoke 2>&1 | tee ../smoke.log
           grep -F 'FOUNDRY_VALIDATION true' ../smoke.log
           if grep -E 'SCRIPT ERROR|Parse Error|FOUNDRY VALIDATION FAILED' ../import.log ../smoke.log; then exit 1; fi
+      - name: Render real studio screenshots with software OpenGL
+        run: |
+          set -euxo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y xvfb libgl1-mesa-dri
+          cd labs/character-foundry/project
+          LIBGL_ALWAYS_SOFTWARE=1 xvfb-run -a -s "-screen 0 1280x720x24" Godot_v4.6-stable_linux.x86_64 --path . --resolution 1100x520 -- --capture 2>&1 | tee ../render.log
+          test -s ../foundry-rest.png
+          test -s ../foundry-face.png
+          if grep -E 'SCRIPT ERROR|Parse Error' ../render.log; then exit 1; fi
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: foundry-render-preview
+          path: labs/character-foundry/foundry-*.png
       - name: Package standalone Godot project
         run: |
           cd labs/character-foundry/project

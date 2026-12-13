@@ -1,5 +1,5 @@
 extends Control
-const MODEL = preload("res://assets/player.glb")
+const MODEL = preload("res://assets/player_normalized.glb")
 const CLIPS = preload("res://assets/clips.glb")
 const KIT_COLORS = [Color("#168451"),Color("#214c8d"),Color("#a92c3d"),Color("#ddd9d1")]
 var stage: Node3D
@@ -27,6 +27,7 @@ var skin_materials: Array[StandardMaterial3D] = []
 var skin_original: Array[Color] = []
 
 func _ready() -> void:
+    layout_direction=Control.LAYOUT_DIRECTION_LTR
     var margin := MarginContainer.new()
     margin.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
     for side in ["left","right","top","bottom"]:
@@ -82,11 +83,6 @@ func _ready() -> void:
     source_sk=find_skeleton(source)
     anim=find_anim(source)
     bounds=measure(model)
-    # Imported base has its feet near z=0 and head toward negative z.
-    # Rotate the whole instance, preserving local skeleton and bind transforms.
-    if bounds.size.z>bounds.size.y*1.5:
-        model.rotation.x+=PI/2.0
-        bounds=measure(model)
     if bounds.size.y>0.01:
         model.position-=Vector3(bounds.get_center().x,bounds.position.y,bounds.get_center().z)
     prepare_materials(model)
@@ -122,6 +118,18 @@ func _ready() -> void:
     update_camera()
     if "--smoke" in OS.get_cmdline_user_args():
         next_motion()
+    if "--capture" in OS.get_cmdline_user_args():
+        spin=false
+        actor.rotation.y=0.0
+        await get_tree().create_timer(0.8).timeout
+        await RenderingServer.frame_post_draw
+        get_viewport().get_texture().get_image().save_png("res://../foundry-rest.png")
+        close_up=true
+        update_camera()
+        await get_tree().create_timer(0.5).timeout
+        await RenderingServer.frame_post_draw
+        get_viewport().get_texture().get_image().save_png("res://../foundry-face.png")
+        get_tree().quit()
 
 func add_light(at: Vector3,tint: Color,power: float) -> void:
     var light := OmniLight3D.new()
@@ -175,6 +183,7 @@ func measure(n: Node) -> AABB:
 func prepare_materials(n: Node) -> void:
     if n is MeshInstance3D:
         var m := n as MeshInstance3D
+        m.extra_cull_margin=3.0
         for i in range(m.mesh.get_surface_count()):
             var old: Material=m.get_active_material(i)
             if not old is StandardMaterial3D:
