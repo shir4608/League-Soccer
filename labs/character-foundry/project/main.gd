@@ -1,10 +1,12 @@
 extends Control
 const MODEL = preload("res://assets/player_normalized.glb")
+const PREVIEW = preload("res://assets/player_preview.glb")
 const CLIPS = preload("res://assets/clips.glb")
 const KIT_COLORS = [Color("#168451"),Color("#214c8d"),Color("#a92c3d"),Color("#ddd9d1")]
 var stage: Node3D
 var actor: Node3D
 var model: Node3D
+var preview: Node3D
 var source: Node3D
 var target_sk: Skeleton3D
 var source_sk: Skeleton3D
@@ -76,16 +78,23 @@ func _ready() -> void:
     stage.add_child(actor)
     model=MODEL.instantiate() as Node3D
     actor.add_child(model)
+    model.visible=false
+    preview=PREVIEW.instantiate() as Node3D
+    actor.add_child(preview)
     source=CLIPS.instantiate() as Node3D
     source.visible=false
     stage.add_child(source)
     target_sk=find_skeleton(model)
     source_sk=find_skeleton(source)
     anim=find_anim(source)
-    bounds=measure(model)
+    # The baked preview is already upright and centered in scene coordinates.
+    # Never recenter the animated rig with raw bind-space mesh AABBs.
+    bounds=measure(preview)
     if bounds.size.y>0.01:
-        model.position-=Vector3(bounds.get_center().x,bounds.position.y,bounds.get_center().z)
+        preview.position-=Vector3(bounds.get_center().x,bounds.position.y,bounds.get_center().z)
+    print("RIG RAW BOUNDS (diagnostic only) ",measure(model))
     prepare_materials(model)
+    prepare_materials(preview)
     set_kit(0)
     if source_sk!=null and target_sk!=null:
         for i in range(target_sk.get_bone_count()):
@@ -123,12 +132,18 @@ func _ready() -> void:
         actor.rotation.y=0.0
         await get_tree().create_timer(0.8).timeout
         await RenderingServer.frame_post_draw
-        get_viewport().get_texture().get_image().save_png("res://../foundry-rest.png")
+        var out_dir: String=ProjectSettings.globalize_path("res://").path_join("..")
+        get_viewport().get_texture().get_image().save_png(out_dir.path_join("foundry-rest.png"))
         close_up=true
         update_camera()
         await get_tree().create_timer(0.5).timeout
         await RenderingServer.frame_post_draw
-        get_viewport().get_texture().get_image().save_png("res://../foundry-face.png")
+        get_viewport().get_texture().get_image().save_png(out_dir.path_join("foundry-face.png"))
+        close_up=false
+        next_motion()
+        await get_tree().create_timer(0.5).timeout
+        await RenderingServer.frame_post_draw
+        get_viewport().get_texture().get_image().save_png(out_dir.path_join("foundry-motion.png"))
         get_tree().quit()
 
 func add_light(at: Vector3,tint: Color,power: float) -> void:
@@ -246,11 +261,15 @@ func next_motion() -> void:
     clip_index=(clip_index+1)%clips.size()
     if clips[clip_index]=="RESET" and clips.size()>1:
         clip_index=(clip_index+1)%clips.size()
+    model.visible=true
+    preview.visible=false
     anim.play(clips[clip_index])
     refresh()
 
 func rest_pose() -> void:
     clip_index=-1
+    model.visible=false
+    preview.visible=true
     if anim!=null:
         anim.stop()
     if target_sk!=null:
@@ -259,7 +278,7 @@ func rest_pose() -> void:
 
 func refresh() -> void:
     if info!=null:
-        var motion: String="REST" if clip_index<0 else clips[clip_index]
+        var motion: String="BAKED REST" if clip_index<0 else "EXPERIMENTAL RIG: "+clips[clip_index]
         info.text="MAKEHUMAN BASE / %d mapped bones / %d clips / %s / %s" % [pairs.size(),clips.size(),motion,"NATURAL" if style_index==0 else "SOFT"]
         if not loaded_ok:
             info.text+=" / CHECK IMPORT"

@@ -29,7 +29,7 @@ jobs:
       - name: Normalize skin bind space before import
         run: |
           set -euxo pipefail
-          python3 -m pip install --break-system-packages numpy
+          python3 -m pip install --break-system-packages numpy pillow
           cd labs/character-foundry
           python3 normalize_skin.py project/assets/player.glb project/assets/player_normalized.glb | tee normalize.log
           rm project/assets/player.glb
@@ -54,9 +54,21 @@ jobs:
           sudo apt-get update -qq
           sudo apt-get install -y xvfb libgl1-mesa-dri
           cd labs/character-foundry/project
-          LIBGL_ALWAYS_SOFTWARE=1 xvfb-run -a -s "-screen 0 1280x720x24" Godot_v4.6-stable_linux.x86_64 --path . --resolution 1100x520 -- --capture 2>&1 | tee ../render.log
+          LIBGL_ALWAYS_SOFTWARE=1 timeout 120 xvfb-run -a -s "-screen 0 1280x720x24" Godot_v4.6-stable_linux.x86_64 --path . --resolution 1100x520 -- --capture 2>&1 | tee ../render.log
           test -s ../foundry-rest.png
           test -s ../foundry-face.png
+          test -s ../foundry-motion.png
+          python3 - <<'PY'
+          from PIL import Image
+          import numpy as np
+          a=np.asarray(Image.open('../foundry-rest.png').convert('RGB')).astype(float)
+          h,w,_=a.shape
+          region=a[int(h*.12):int(h*.70),int(w*.30):int(w*.70)]
+          r,g,b=region.transpose(2,0,1)
+          green=((g>r*1.23)&(g>b*1.12)&(g>30)).sum()
+          print('STUDIO GREEN KIT PIXELS',green)
+          assert green>100, 'No green kit visible in central studio area'
+          PY
           if grep -E 'SCRIPT ERROR|Parse Error' ../render.log; then exit 1; fi
       - uses: actions/upload-artifact@v4
         if: always()

@@ -134,4 +134,29 @@ j['buffers'][0]['byteLength']=len(buf)
 js=json.dumps(j,separators=(',',':')).encode();js+=b' '*((-len(js))%4)
 out=struct.pack('<4sII',b'glTF',2,12+8+len(js)+8+len(buf))+struct.pack('<II',len(js),0x4e4f534a)+js+struct.pack('<II',len(buf),0x004e4942)+buf
 dst.write_bytes(out)
+
 print('Normalized GLB written',len(out))
+# A separate, exact baked rest-pose preview, with no dependency on Godot's
+# skeletal import convention. Same visible geometry, textures and materials.
+static=copy.deepcopy(j)
+static.pop('skins',None)
+static.pop('animations',None)
+static_nodes=[]
+for node in nodes:
+    if 'mesh' not in node or 'skin' not in node: continue
+    mesh=static['meshes'][node['mesh']]
+    for prim in mesh['primitives']:
+        for attr in list(prim['attributes']):
+            if attr.startswith(('JOINTS_','WEIGHTS_')):
+                del prim['attributes'][attr]
+    static_nodes.append({'name':node['name'],'mesh':node['mesh'],'matrix':m.flatten(order='F').tolist()})
+assert len(static_nodes)==len(rebind)
+static['nodes']=static_nodes
+static['scenes']=[{'nodes':list(range(len(static_nodes)))}]
+static['scene']=0
+js=json.dumps(static,separators=(',',':')).encode();js+=b' '*((-len(js))%4)
+out=struct.pack('<4sII',b'glTF',2,12+8+len(js)+8+len(buf))+struct.pack('<II',len(js),0x4e4f534a)+js+struct.pack('<II',len(buf),0x004e4942)+buf
+preview=dst.with_name('player_preview.glb')
+preview.write_bytes(out)
+print('Baked rest preview written',len(out))
+
