@@ -1,0 +1,235 @@
+name: Horizon Character Remodel 01
+on:
+  push:
+    branches: [horizon-blender-lab]
+    paths: ['.github/workflows/horizon-remodel-01.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  remodel:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Blender
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y blender python3-numpy
+      - name: Acquire anatomical reference assets
+        run: |
+          mkdir -p /tmp/horizon-mh remodel-output
+          curl -fL --retry 2 --max-time 90 https://raw.githubusercontent.com/makehumancommunity/makehuman/master/makehuman/data/3dobjs/base.obj -o /tmp/horizon-mh/base.obj
+          curl -fL --retry 2 --max-time 90 https://raw.githubusercontent.com/makehumancommunity/makehuman/master/makehuman/data/targets/macrodetails/african-male-young.target -o /tmp/horizon-mh/young.target
+          curl -fL --retry 1 --connect-timeout 15 --max-time 75 https://download.tuxfamily.org/makehuman/assets/1.2/base/skins/textures/young_darkskinned_male_diffuse.png -o /tmp/horizon-mh/skin.png || curl -fL --retry 1 --connect-timeout 15 --max-time 75 https://download.tuxfamily.org/makehuman/assets/1.1/base/skins/textures/young_darkskinned_male_diffuse.png -o /tmp/horizon-mh/skin.png
+      - name: Remodel and render
+        run: |
+          cat >/tmp/horizon_remodel.py <<'PY'
+          import bpy, bmesh, math, json, struct, hashlib
+          from mathutils import Vector
+          from pathlib import Path
+          root=Path.cwd()
+          out=root/'remodel-output'
+          source=root/'horizon_art_lab/input/sculpt_body.glb'
+          asset=Path('/tmp/horizon-mh')
+          def read_glb(p):
+              b=p.read_bytes()
+              n,=struct.unpack_from('<I',b,12)
+              return json.loads(b[20:20+n])
+          def signature(p):
+              j=read_glb(p)
+              return {'joints':[[j['nodes'][i].get('name') for i in s['joints']] for s in j.get('skins',[])], 'actions':sorted(a['name'] for a in j.get('animations',[]))}
+          bpy.ops.wm.read_factory_settings(use_empty=True)
+          bpy.ops.import_scene.gltf(filepath=str(source))
+          body=bpy.data.objects['OriginalFullbody']
+          rig=next(o for o in bpy.context.scene.objects if o.type=='ARMATURE')
+          rig.data.pose_position='REST'
+          bpy.context.view_layer.update()
+          skin_slot=next(i for i,m in enumerate(body.data.materials) if m.name=='skin_head')
+          ids={i for p in body.data.polygons if p.material_index==skin_slot for i in p.vertices}
+          old=[body.data.vertices[i].co.copy() for i in ids]
+          lo=Vector(tuple(min(v[i] for v in old) for i in range(3)))
+          hi=Vector(tuple(max(v[i] for v in old) for i in range(3)))
+          assert (hi-lo).z>0.15, 'Unexpected mesh axis/scale'
+          # Parse source topology and its UVs; use actual anatomy rather than improvised face primitives.
+          pos=[]; uv=[]; faces=[]; group=''; eyes={}
+          for line in (asset/'base.obj').read_text().splitlines():
+              s=line.split()
+              if not s: continue
+              if s[0]=='v': pos.append(Vector(map(float,s[1:4])))
+              elif s[0]=='vt': uv.append(tuple(map(float,s[1:3])))
+              elif s[0]=='g': group=s[1]
+              elif s[0]=='f' and (group=='body' or group in ('helper-l-eye','helper-r-eye')):
+                  f=[tuple(int(x)-1 for x in q.split('/')[:2]) for q in s[1:]]
+                  if group=='body':
+                      if all(pos[i].y>5.92 for i,t in f): faces.append(f)
+                  else: eyes.setdefault(group,set()).update(i for i,t in f)
+          for line in (asset/'young.target').read_text().splitlines():
+              s=line.split()
+              if len(s)==4 and s[0].isdigit(): pos[int(s[0])]+=Vector(map(float,s[1:]))
+          assert len(faces)>1000
+          used=sorted({i for f in faces for i,t in f})
+          a=Vector(tuple(min(pos[j][i] for j in used) for i in range(3)))
+          b=Vector(tuple(max(pos[j][i] for j in used) for i in range(3)))
+          def fit(v):
+              q=(v-a)
+              q=Vector(tuple(q[i]/(b[i]-a[i]) for i in range(3)))
+              # MakeHuman +Z faces forward; imported glTF faces -Y.
+              return Vector((lo.x+q.x*(hi.x-lo.x),hi.y-q.z*(hi.y-lo.y),lo.z+q.y*(hi.z-lo.z)))
+          def mat(name,color,roughness):
+              m=bpy.data.materials.new(name); m.use_nodes=True
+              p=m.node_tree.nodes.get('Principled BSDF')
+              p.inputs['Base Color'].default_value=(*color,1)
+              p.inputs['Roughness'].default_value=roughness
+              p.inputs['Specular IOR Level'].default_value=.25
+              m.diffuse_color=(*color,1)
+              return m
+          skin=mat('Horizon skin - warm matte',(.29,.145,.085),.66)
+          face=mat('Horizon face - anatomical painted skin',(.29,.145,.085),.62)
+          tex=face.node_tree.nodes.new('ShaderNodeTexImage')
+          tex.image=bpy.data.images.load(str(asset/'skin.png'))
+          tex.image.pack()
+          face.node_tree.links.new(tex.outputs['Color'],face.node_tree.nodes['Principled BSDF'].inputs['Base Color'])
+          # Approximate the limb tone from the actual neck texture, in linear color.
+          neck_uv=[uv[t] for f in faces for i,t in f if (pos[i].y-a.y)/(b.y-a.y)<.12]
+          image=tex.image; w,h=image.size
+          px=image.pixels[:]
+          samples=[]
+          for u,v in neck_uv:
+              k=4*(min(h-1,max(0,int(v*h)))*w+min(w-1,max(0,int(u*w))))
+              c=px[k:k+3]
+              if min(c)>.02 and max(c)<.95: samples.append(c)
+          if samples:
+              from statistics import median
+              c=tuple(median(s[i] for s in samples) for i in range(3))
+              skin.node_tree.nodes['Principled BSDF'].inputs['Base Color'].default_value=(*c,1)
+              skin.diffuse_color=(*c,1)
+          hair=mat('Horizon short cropped hair',(.026,.015,.010),.85)
+          jersey=mat('Horizon deep petrol kit',(.025,.12,.18),.8)
+          socks=mat('Horizon navy socks',(.018,.033,.06),.82)
+          shorts=mat('Horizon navy shorts',(.018,.033,.06),.78)
+          boot=mat('Horizon charcoal boots',(.025,.028,.032),.55)
+          sole=mat('Horizon boot sole',(.012,.015,.018),.9)
+          # Replace original head faces only; preserve all existing body weights and UVs.
+          bm=bmesh.new(); bm.from_mesh(body.data)
+          bmesh.ops.delete(bm,geom=[f for f in bm.faces if f.material_index==skin_slot],context='FACES')
+          bm.to_mesh(body.data); bm.free(); body.data.update()
+          for i,m in enumerate(list(body.data.materials)):
+              if m.name.startswith('skin'): body.data.materials[i]=skin
+              elif m.name=='kit': body.data.materials[i]=jersey
+              elif m.name=='shoe': body.data.materials[i]=boot
+              elif m.name=='sole': body.data.materials[i]=sole
+          body.data.materials.append(shorts); sh=len(body.data.materials)-1
+          body.data.materials.append(socks); so=len(body.data.materials)-1
+          for p in body.data.polygons:
+              p.use_smooth=True
+              if body.data.materials[p.material_index]==jersey:
+                  z=sum(body.data.vertices[i].co.z for i in p.vertices)/len(p.vertices)
+                  if z<.61: p.material_index=so
+                  elif z<1.0: p.material_index=sh
+          # All replacement head surfaces are bound to the existing neck joint.
+          def bind(obj):
+              obj.parent=body.parent
+              obj.matrix_world=body.matrix_world.copy()
+              vg=obj.vertex_groups.new(name='neck')
+              vg.add(list(range(len(obj.data.vertices))),1,'REPLACE')
+              mod=obj.modifiers.new('Existing player rig','ARMATURE'); mod.object=rig
+          def mesh_from(name,fs,material,offset=0.0):
+              idx=sorted({i for f in fs for i,t in f}); lookup={j:i for i,j in enumerate(idx)}
+              vertices=[fit(pos[j]) for j in idx]
+              if offset:
+                  center=fit((a+b)*.5)
+                  vertices=[v+(v-center).normalized()*offset for v in vertices]
+              me=bpy.data.meshes.new(name)
+              me.from_pydata(vertices,[],[[lookup[i] for i,t in f] for f in fs]); me.update()
+              obj=bpy.data.objects.new(name,me); bpy.context.collection.objects.link(obj); me.materials.append(material)
+              layer=me.uv_layers.new(name='UVMap')
+              for p,f in zip(me.polygons,fs):
+                  p.use_smooth=True
+                  for li,(i,t) in zip(p.loop_indices,f): layer.data[li].uv=uv[t]
+              bind(obj)
+              return obj
+          head=mesh_from('Anatomical head',faces,face)
+          # Close-cropped sculpted scalp, derived from the anatomical surface.
+          def scalp(v):
+              q=Vector(tuple((v[i]-a[i])/(b[i]-a[i]) for i in range(3)))
+              front=max(0,min(1,(q.z-.38)/.52))
+              return q.y>.59+.21*front
+          hf=[f for f in faces if all(scalp(pos[i]) for i,t in f)]
+          assert hf
+          mesh_from('Cropped scalp',hf,hair,.004)
+          white=mat('Eye whites',(.64,.58,.51),.31)
+          iris=mat('Brown iris',(.075,.035,.015),.32)
+          pupil=mat('Pupil',(.008,.006,.005),.24)
+          for name,ix in eyes.items():
+              ep=[fit(pos[i]) for i in ix]
+              e0=Vector(tuple(min(v[k] for v in ep) for k in range(3)))
+              e1=Vector(tuple(max(v[k] for v in ep) for k in range(3)))
+              c=(e0+e1)*.5; r=(e1-e0)*.5
+              if min(r)<.001: continue
+              # Make ellipsoid in mesh-local coordinates; all transforms baked before binding.
+              def sphere(name,c,r,m):
+                  bpy.ops.mesh.primitive_uv_sphere_add(segments=24,ring_count=12)
+                  o=bpy.context.object; o.name=name
+                  for v in o.data.vertices: v.co=Vector(tuple(v.co[k]*r[k]+c[k] for k in range(3)))
+                  o.data.materials.append(m)
+                  for p in o.data.polygons: p.use_smooth=True
+                  bind(o)
+              sphere(name,c,r,white)
+              front=c-Vector((0,r.y*.94,0))
+              sphere(name+' iris',front,Vector((r.x*.46,r.y*.085,r.z*.46)),iris)
+              sphere(name+' pupil',front-Vector((0,r.y*.075,0)),Vector((r.x*.20,r.y*.045,r.z*.20)),pupil)
+          # Save/export without cameras or lights; retain source animation clips.
+          rig.data.pose_position='POSE'
+          bpy.context.view_layer.update()
+          bpy.ops.wm.save_as_mainfile(filepath=str(out/'remodel-01.blend'))
+          bpy.ops.export_scene.gltf(filepath=str(out/'remodel-01.glb'),export_format='GLB',export_animations=True)
+          src=signature(source); dst=signature(out/'remodel-01.glb')
+          report={'source':src,'export':dst,'joint_names_match':all(set(x)==set(src['joints'][0]) for x in dst['joints']) and bool(dst['joints']),'animation_names_match':src['actions']==dst['actions'],'source_sha256':hashlib.sha256(source.read_bytes()).hexdigest(),'head_faces':len(faces),'limitations':['first look-development prototype','13-bone test rig, not original 36-bone engine rig','original body geometry retained; no full body sculpt yet','cropped scalp prototype, not final hairstyle']}
+          (out/'report.json').write_text(json.dumps(report,indent=2))
+          print(json.dumps(report,indent=2))
+          # Render on rest pose for anatomy inspection and idle for animation preview.
+          scene=bpy.context.scene
+          scene.render.engine='CYCLES'; scene.cycles.device='CPU'; scene.cycles.samples=48
+          scene.cycles.use_denoising=False
+          scene.render.resolution_x=900; scene.render.resolution_y=1100
+          scene.render.resolution_percentage=100
+          scene.world=bpy.data.worlds.new('Studio world'); scene.world.use_nodes=True
+          scene.world.node_tree.nodes['Background'].inputs[0].default_value=(.10,.13,.18,1)
+          scene.world.node_tree.nodes['Background'].inputs[1].default_value=.45
+          def aim(o,p): o.rotation_euler=(p-o.location).to_track_quat('-Z','Y').to_euler()
+          center=body.matrix_world @ Vector((0,0,.96))
+          hc=body.matrix_world @ ((lo+hi)*.5)
+          def area(name,loc,power,size):
+              d=bpy.data.lights.new(name,'AREA'); d.energy=power; d.shape='DISK'; d.size=size
+              o=bpy.data.objects.new(name,d); scene.collection.objects.link(o); o.location=loc; aim(o,hc)
+          area('Soft key',(-2,-3,3.3),450,2)
+          area('Fill',(2,-2,1.8),180,2.5)
+          area('Rim',(1,2,2.8),380,1.5)
+          cam=bpy.data.objects.new('Review',bpy.data.cameras.new('Review')); scene.collection.objects.link(cam); scene.camera=cam
+          cam.data.type='ORTHO'
+          rig.data.pose_position='REST'; bpy.context.view_layer.update()
+          def render(name,target,angle,scale):
+              t=math.radians(angle)
+              cam.location=target+Vector((math.sin(t)*4,-math.cos(t)*4,.10))
+              aim(cam,target); cam.data.ortho_scale=scale
+              scene.render.filepath=str(out/(name+'.png')); bpy.ops.render.render(write_still=True)
+          render('full-front',center,0,2.1)
+          render('full-three-quarter',center,35,2.1)
+          render('head-front',hc,0,.37)
+          render('head-three-quarter',hc,40,.37)
+          render('head-profile',hc,90,.37)
+          rig.data.pose_position='POSE'
+          scene.frame_set(10); bpy.context.view_layer.update()
+          render('pose-check',center,35,2.1)
+          assert report['joint_names_match'] and report['animation_names_match'], 'Export signature mismatch; do not install'
+          PY
+          blender --background --python-exit-code 1 --python /tmp/horizon_remodel.py
+      - name: Upload art review
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: horizon-remodel-01-review
+          path: remodel-output/
+          if-no-files-found: warn
+          retention-days: 7
