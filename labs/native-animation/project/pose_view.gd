@@ -50,7 +50,7 @@ func _ready() -> void:
         var b := TAU*(i+1)/48.0
         line(Vector2(cos(a),sin(a))*9.15,Vector2(cos(b),sin(b))*9.15,white)
     for side in [-1,1]:
-        var x := 55.0*side
+        var x: float = 55.0*float(side)
         for box_size in [Vector2(16.5,20.16),Vector2(5.5,9.16)]:
             var inside: float = x-side*box_size.x
             line(Vector2(x,-box_size.y),Vector2(inside,-box_size.y),white)
@@ -121,7 +121,7 @@ func clear_anim(n: Node) -> void:
 func apply_kit(n: Node, side: int) -> void:
     if n is MeshInstance3D and n.mesh != null:
         for i in range(n.mesh.get_surface_count()):
-            var original := n.get_active_material(i)
+            var original: Material = (n as MeshInstance3D).get_active_material(i)
             if original is StandardMaterial3D:
                 var key := "%s:%s" % [original.get_instance_id(),side]
                 if not kit_cache.has(key):
