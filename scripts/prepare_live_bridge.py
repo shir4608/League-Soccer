@@ -159,7 +159,22 @@ void Match::PublishBridgeFrame() {
       o << ",\\"facing\\":";
       vec(p->GetBodyDirectionVec());
       o << ",\\"action\\":" << static_cast<int>(p->GetCurrentFunctionType())
-        << ",\\"anim_frame\\":" << p->GetFrameNum() << '}';
+        << ",\\"anim_frame\\":" << p->GetFrameNum();
+      // Names are source paths, mirrored source paths, or generated descriptors.
+      // Keep schema 1 and old fields intact for the Soccer Hype viewer.
+      const Anim* current=p->GetCurrentAnim();
+      if (current && current->anim) {
+        std::string clip=current->anim->GetName();
+        // Known names are ASCII paths/descriptors. Sanitize JSON delimiters.
+        for (char& c:clip) {
+          const unsigned char u=static_cast<unsigned char>(c);
+          if (u<32 || u>=127 || u==34 || u==92) c='_';
+        }
+        o << ",\\"anim_clip\\":\\"" << clip << '"'
+          << ",\\"anim_id\\":" << current->id
+          << ",\\"anim_frames\\":" << current->anim->GetFrameCount();
+      }
+      o << '}';
     }
   }
   o << "]}";

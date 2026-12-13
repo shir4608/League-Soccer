@@ -1,10 +1,16 @@
 name: League Live companion APK
 on:
-  push:
-    branches: [godot-bridge-lab]
-    paths:
-      - '.github/workflows/league-live-apk.yml'
+  workflow_call:
+    inputs:
+      native_run_id:
+        required: true
+        type: string
   workflow_dispatch:
+    inputs:
+      native_run_id:
+        description: Successful native workflow run ID
+        required: true
+        type: string
 permissions:
   contents: read
   actions: read
@@ -21,7 +27,7 @@ jobs:
           name: league-live-native-arm64
           path: native-artifact
           github-token: ${{ github.token }}
-          run-id: 49030437726
+          run-id: ${{ inputs.native_run_id }}
       - name: Set up packaging tools
         run: |
           set -euo pipefail
@@ -116,7 +122,7 @@ jobs:
         run: |
           set -euo pipefail
           cat > lab/AndroidManifest.xml <<'XML'
-          <manifest xmlns:android="http://schemas.android.com/apk/res/android" package="com.soccerhype.live" android:versionCode="1" android:versionName="0.1-live">
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android" package="com.soccerhype.live" android:versionCode="5" android:versionName="0.5-live">
             <uses-sdk android:minSdkVersion="28" android:targetSdkVersion="34"/>
             <uses-permission android:name="android.permission.INTERNET"/>
             <uses-permission android:name="android.permission.FOREGROUND_SERVICE"/>

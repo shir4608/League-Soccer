@@ -8,6 +8,7 @@ on:
   workflow_dispatch:
 permissions:
   contents: read
+  actions: read
 jobs:
   native:
     runs-on: ubuntu-24.04
@@ -118,3 +119,9 @@ jobs:
         with:
           path: ~/.cache/vcpkg/archives
           key: vcpkg-android-arm64-api28-ndk27-${{ hashFiles('vcpkg.json', 'scripts/prepare_android_native.py') }}
+
+  package:
+    needs: native
+    uses: ./.github/workflows/league-live-apk.yml
+    with:
+      native_run_id: ${{ format('{0}', github.run_id) }}
