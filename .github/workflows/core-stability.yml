@@ -1,0 +1,144 @@
+name: Horizon Core Stability 0.3.0 - baseline lifecycle
+on:
+  push:
+    branches: [godot-bridge-lab]
+    paths:
+      - 'labs/core-stability/**'
+      - '.github/workflows/core-stability.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+jobs:
+  package:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          lfs: true
+      - uses: actions/download-artifact@v4
+        with:
+          name: kickoff-native-binaries
+          path: baseline-native
+          github-token: ${{ github.token }}
+          run-id: 49088044978
+      - name: Install export toolchain
+        run: |
+          set -euxo pipefail
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "platforms;android-35" "build-tools;35.0.1"
+          wget -q https://github.com/godotengine/godot-builds/releases/download/4.6-stable/Godot_v4.6-stable_linux.x86_64.zip -O /tmp/godot.zip
+          unzip -q /tmp/godot.zip -d /tmp/godot
+          chmod +x /tmp/godot/Godot_v4.6-stable_linux.x86_64
+          echo "/tmp/godot" >> "$GITHUB_PATH"
+          wget -q https://github.com/godotengine/godot-builds/releases/download/4.6-stable/Godot_v4.6-stable_export_templates.tpz -O /tmp/templates.zip
+          unzip -q /tmp/templates.zip -d /tmp/godot-templates
+          mkdir -p "$HOME/.local/share/godot/export_templates/4.6.stable"
+          cp /tmp/godot-templates/templates/android_debug.apk "$HOME/.local/share/godot/export_templates/4.6.stable/"
+          cp /tmp/godot-templates/templates/android_release.apk "$HOME/.local/share/godot/export_templates/4.6.stable/"
+      - name: Restore exact tested native libraries and measure possible savings
+        run: |
+          set -euxo pipefail
+          for lib in libfootball_core.so libembedded_probe.so; do
+            src="$(find baseline-native -type f -name "$lib" -print -quit)"
+            test -n "$src"
+            cp "$src" labs/core-stability/project/bin/
+          done
+          cd labs/core-stability/project/bin
+          sha256sum *.so | tee ../../baseline-libraries.sha256
+          readelf -h libfootball_core.so | grep AArch64
+          # Audit potential reduction on copies only; ship exact proven native binaries.
+          mkdir -p /tmp/strip-audit
+          strip_tool="$(find "$ANDROID_HOME/ndk" -path '*/bin/llvm-strip' -type f -print -quit)"
+          if [ -n "$strip_tool" ]; then
+            for lib in libfootball_core.so libembedded_probe.so; do
+              cp "$lib" "/tmp/strip-audit/$lib"
+              "$strip_tool" --strip-unneeded "/tmp/strip-audit/$lib"
+              printf '%s original=%s stripped=%s\n' "$lib" "$(stat -c%s "$lib")" "$(stat -c%s "/tmp/strip-audit/$lib")" | tee -a ../../size-audit.txt
+            done
+          else
+            echo "llvm-strip not available; strip audit skipped" > ../../size-audit.txt
+          fi
+      - name: Preserve compiled Android libraries before export
+        uses: actions/upload-artifact@v4
+        with:
+          name: kickoff-native-binaries
+          path: |
+            labs/core-stability/project/bin/libembedded_probe.so
+            labs/core-stability/project/bin/libfootball_core.so
+          if-no-files-found: error
+      - name: Pack original runtime assets
+        run: |
+          set -euo pipefail
+          python3 scripts/prepare_android_native.py
+          python3 - <<'PY'
+          from pathlib import Path
+          from zipfile import ZipFile, ZIP_DEFLATED
+          root=Path("data")
+          assert (root/"databases/default/database.sqlite").read_bytes()[:16] == b"SQLite format 3\x00"
+          with ZipFile("labs/core-stability/project/runtime.zip","w",ZIP_DEFLATED,compresslevel=3) as z:
+              count=0
+              for sub in ("databases","media","locale"):
+                  for p in sorted((root/sub).rglob("*")):
+                      if not p.is_file(): continue
+                      if p.stat().st_size<1024 and p.read_bytes().startswith(b"version https://git-lfs.github.com/spec/v1"):
+                          raise RuntimeError(str(p))
+                      name=p.relative_to(root).as_posix()
+                      z.write(p,name)
+                      if sub=="locale": z.write(p,"data/"+name)
+                      count+=1
+              config='"context_x" "960"\n"context_y" "540"\n"context_fullscreen" "true"\n"debug" "true"\n"quick_start" "false"\n"menu_smoke_test_full_match" "true"\n"menu_smoke_quit_delay_ms" "60000"\n"graphics3d_frametime_ms" "16"\n'
+              z.writestr("football.config",config)
+              z.writestr("data/football.config",config)
+              assert count>100
+          print("Runtime archive bytes:", Path("labs/core-stability/project/runtime.zip").stat().st_size)
+          PY
+      - name: Export Godot APK
+        run: |
+          set -euxo pipefail
+          mkdir -p "$HOME/.config/godot" "$HOME/.android"
+          keytool -genkeypair -keystore "$HOME/.android/debug.keystore" -storepass android -keypass android -alias androiddebugkey -dname "CN=Horizon Embedded Lab" -keyalg RSA -keysize 2048 -validity 10000 -noprompt
+          java_dir="$(dirname "$(dirname "$(readlink -f "$(command -v javac)")")")"
+          printf '[gd_resource type="EditorSettings" format=3]\n\n[resource]\nexport/android/android_sdk_path = "%s"\nexport/android/java_sdk_path = "%s"\nexport/android/debug_keystore = "%s"\n' "$ANDROID_HOME" "$java_dir" "$HOME/.android/debug.keystore" > "$HOME/.config/godot/editor_settings-4.6.tres"
+          export GODOT_ANDROID_KEYSTORE_DEBUG_PATH="$HOME/.android/debug.keystore"
+          export GODOT_ANDROID_KEYSTORE_DEBUG_USER=androiddebugkey
+          export GODOT_ANDROID_KEYSTORE_DEBUG_PASSWORD=android
+          cd labs/core-stability
+          godot=Godot_v4.6-stable_linux.x86_64
+          # Import with the extension descriptor temporarily absent: editor must not load ARM code.
+          mv project/bin/probe.gdextension probe.gdextension.staged
+          trap 'mv -f probe.gdextension.staged project/bin/probe.gdextension 2>/dev/null || true' EXIT
+          "$godot" --headless --path project --editor --import --quit 2>&1 | tee import.log
+          mv probe.gdextension.staged project/bin/probe.gdextension
+          trap - EXIT
+          # Register the Android-only descriptor for the exporter (no Linux library needed).
+          mkdir -p project/.godot
+          printf 'res://bin/probe.gdextension\n' > project/.godot/extension_list.cfg
+          "$godot" --headless --verbose --path project --export-debug Android "$PWD/Horizon-Core-Stability-0.3.0.apk" 2>&1 | tee export.log
+          test -s Horizon-Core-Stability-0.3.0.apk
+          python3 - <<'PY'
+          from zipfile import ZipFile
+          with ZipFile("Horizon-Core-Stability-0.3.0.apk") as z:
+              for path in ("lib/arm64-v8a/libembedded_probe.so","lib/arm64-v8a/libfootball_core.so"):
+                  assert path in z.namelist(), path
+              assert any(x.endswith('/runtime.zip') for x in z.namelist()), 'runtime asset missing'
+              assert z.testzip() is None
+              print("Both native libraries packaged; APK bytes verified")
+          PY
+          "$ANDROID_HOME/build-tools/35.0.1/apksigner" verify --verbose Horizon-Core-Stability-0.3.0.apk
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Horizon-Core-Stability-0.3.0-APK
+          path: labs/core-stability/Horizon-Core-Stability-0.3.0.apk
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: kickoff-diagnostics
+          path: |
+            labs/core-stability/*.log
+            labs/core-stability/*-elf.txt
+            labs/core-stability/core-*.txt
+            labs/core-stability/size-audit.txt
+            labs/core-stability/baseline-libraries.sha256
+          if-no-files-found: warn
