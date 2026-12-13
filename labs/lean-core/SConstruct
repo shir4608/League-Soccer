@@ -1,0 +1,8 @@
+#!/usr/bin/env python
+env = SConscript("godot-cpp/SConstruct")
+env.Append(CPPPATH=["src"])
+env.Append(LIBS=["dl"])
+env.Append(LINKFLAGS=["-Wl,-z,max-page-size=16384"])
+name = "libembedded_probe.so" if env["platform"] == "android" else "libembedded_probe_linux.so"
+library = env.SharedLibrary("project/bin/" + name, source=Glob("src/*.cpp"))
+Default(library)

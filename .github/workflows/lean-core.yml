@@ -1,0 +1,291 @@
+name: Horizon Lean Core 0.3.1
+on:
+  push:
+    branches: [godot-bridge-lab]
+    paths:
+      - 'labs/lean-core/**'
+      - 'scripts/prepare_embedded_lean.py'
+      - '.github/workflows/lean-core.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+jobs:
+  native:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - name: Prepare isolated Android source
+        run: |
+          python3 scripts/prepare_android_native.py
+          python3 scripts/prepare_live_bridge.py
+          python3 scripts/prepare_pose_bridge.py
+          python3 scripts/prepare_embedded_kickoff.py
+          python3 scripts/prepare_embedded_recovery.py
+          python3 scripts/prepare_embedded_lean.py
+      - name: Configure Android toolchain
+        run: |
+          set -eu
+          sdk="$ANDROID_HOME"
+          ndk="$sdk/ndk/27.2.12479018"
+          if [ ! -f "$ndk/build/cmake/android.toolchain.cmake" ]; then
+            "$sdk/cmdline-tools/latest/bin/sdkmanager" "ndk;27.2.12479018"
+          fi
+          echo "ANDROID_NDK_HOME=$ndk" >> "$GITHUB_ENV"
+      - name: Cache compiled vcpkg packages
+        id: vcpkg-cache
+        uses: actions/cache/restore@v4
+        with:
+          path: ~/.cache/vcpkg/archives
+          key: vcpkg-android-arm64-api28-ndk27-${{ hashFiles('vcpkg.json', 'scripts/prepare_android_native.py') }}
+          restore-keys: |
+            vcpkg-android-arm64-api28-ndk27-
+      - name: Build dependencies and native game
+        run: |
+          set -eu
+          git clone --depth 1 https://github.com/microsoft/vcpkg.git "$RUNNER_TEMP/vcpkg"
+          "$RUNNER_TEMP/vcpkg/bootstrap-vcpkg.sh" -disableMetrics
+          # Match vcpkg dependencies to the engine minimum API, including libc iconv.
+          mkdir -p "$RUNNER_TEMP/android-triplets"
+          triplet="$RUNNER_TEMP/vcpkg/triplets/arm64-android.cmake"
+          if [ ! -f "$triplet" ]; then triplet="$RUNNER_TEMP/vcpkg/triplets/community/arm64-android.cmake"; fi
+          cp "$triplet" "$RUNNER_TEMP/android-triplets/arm64-android.cmake"
+          printf '\nset(VCPKG_CMAKE_SYSTEM_VERSION 28)\n' >> "$RUNNER_TEMP/android-triplets/arm64-android.cmake"
+          mkdir -p "$HOME/.cache/vcpkg/archives"
+          export VCPKG_DEFAULT_BINARY_CACHE="$HOME/.cache/vcpkg/archives"
+          # Test the native libc API before spending time building the game.
+          printf '#include <iconv.h>\nint main(void) { iconv_t c = iconv_open("UTF-8", "UTF-8"); return iconv_close(c); }\n' > "$RUNNER_TEMP/iconv-probe.c"
+          "$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android28-clang" "$RUNNER_TEMP/iconv-probe.c" -o "$RUNNER_TEMP/iconv-probe"
+          cmake -S . -B build-android -G Ninja \
+            -DCMAKE_TOOLCHAIN_FILE="$RUNNER_TEMP/vcpkg/scripts/buildsystems/vcpkg.cmake" \
+            -DVCPKG_TARGET_TRIPLET=arm64-android \
+            -DVCPKG_OVERLAY_TRIPLETS="$RUNNER_TEMP/android-triplets" \
+            -DVCPKG_CHAINLOAD_TOOLCHAIN_FILE="$ANDROID_NDK_HOME/build/cmake/android.toolchain.cmake" \
+            -DCMAKE_SYSTEM_NAME=Android \
+            -DANDROID_NDK="$ANDROID_NDK_HOME" \
+            -DANDROID_ABI=arm64-v8a -DANDROID_PLATFORM=android-28 \
+            -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=OFF
+          # CMake may store toolchain values in generated files rather than the cache.
+          # Log these for diagnosis; the produced ELF is checked strictly below.
+          grep -E 'CMAKE_(C|CXX)_COMPILER[^:]*:|ANDROID_ABI:|CMAKE_SYSTEM_NAME:' build-android/CMakeCache.txt || true
+          find build-android/CMakeFiles -maxdepth 2 -name 'CMake*Compiler.cmake' -exec grep -HE 'set\(CMAKE_(C|CXX)_COMPILER ' {} + || true
+          find build-android/CMakeFiles -maxdepth 2 -name CMakeSystem.cmake -exec grep -HE 'CMAKE_SYSTEM_NAME|CMAKE_SYSTEM_PROCESSOR' {} + || true
+          # Verify the actual configured compiler in CMake's generated metadata.
+          python3 - <<'PY'
+          import os, pathlib, re
+          root = pathlib.Path('build-android/CMakeFiles')
+          ndk = pathlib.Path(os.environ['ANDROID_NDK_HOME']).resolve()
+          for language in ('C', 'CXX'):
+              paths = list(root.glob(f'*/CMake{language}Compiler.cmake'))
+              if len(paths) != 1:
+                  raise SystemExit(f'Expected one {language} compiler metadata file, got {paths}')
+              match = re.search(r'set\(CMAKE_' + language + r'_COMPILER\s+"([^"]+)"\)', paths[0].read_text())
+              if not match or not pathlib.Path(match.group(1)).resolve().is_relative_to(ndk):
+                  raise SystemExit(f'{language} compiler is not from Android NDK: {match}')
+              print(f'{language} Android NDK compiler: {match.group(1)}')
+          PY
+          # Keep building independent targets to report all compile errors in one run.
+          set -o pipefail
+          cmake --build build-android --target gameplayfootball --parallel 2 -- -k 0 2>&1 | tee android-build.log
+      - name: Verify native library
+        run: |
+          test -f build-android/libmain.so
+          file build-android/libmain.so
+          "$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-readelf" -h build-android/libmain.so | tee android-architecture.txt
+          grep -q AArch64 android-architecture.txt
+          "$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-readelf" -d build-android/libmain.so | tee android-dependencies.txt
+          "$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-nm" -D --defined-only build-android/libmain.so > android-exported-symbols.txt
+          grep -E '[[:space:]]SDL_main$' android-exported-symbols.txt
+          grep -E '[[:space:]]soccerhype_snapshot$' android-exported-symbols.txt
+      - uses: actions/upload-artifact@v4
+        with:
+          name: kickoff-native-arm64
+          path: |
+            build-android/libmain.so
+            android-architecture.txt
+            android-dependencies.txt
+            android-exported-symbols.txt
+          if-no-files-found: error
+      - name: Upload build diagnostics even on failure
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: android-build-diagnostics
+          path: |
+            android-build.log
+            build-android/CMakeCache.txt
+            build-android/compile_commands.json
+            build-android/CMakeFiles/CMakeConfigureLog.yaml
+          if-no-files-found: warn
+      - name: Save vcpkg packages even on build failure
+        if: always() && steps.vcpkg-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: ~/.cache/vcpkg/archives
+          key: vcpkg-android-arm64-api28-ndk27-${{ hashFiles('vcpkg.json', 'scripts/prepare_android_native.py') }}
+
+  package:
+    needs: native
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          lfs: true
+      - uses: actions/download-artifact@v4
+        with:
+          name: kickoff-native-arm64
+          path: core-artifact
+      - name: Install export toolchain
+        run: |
+          set -euxo pipefail
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "platforms;android-35" "build-tools;35.0.1" "ndk;27.2.12479018"
+          echo "ANDROID_NDK_ROOT=$ANDROID_HOME/ndk/27.2.12479018" >> "$GITHUB_ENV"
+          echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/27.2.12479018" >> "$GITHUB_ENV"
+          python3 -m pip install --break-system-packages scons==4.8.1 pillow
+          git clone --depth 1 --branch godot-4.3-stable https://github.com/godotengine/godot-cpp.git labs/lean-core/godot-cpp
+          wget -q https://github.com/godotengine/godot-builds/releases/download/4.6-stable/Godot_v4.6-stable_linux.x86_64.zip -O /tmp/godot.zip
+          unzip -q /tmp/godot.zip -d /tmp/godot
+          chmod +x /tmp/godot/Godot_v4.6-stable_linux.x86_64
+          echo "/tmp/godot" >> "$GITHUB_PATH"
+          wget -q https://github.com/godotengine/godot-builds/releases/download/4.6-stable/Godot_v4.6-stable_export_templates.tpz -O /tmp/templates.zip
+          unzip -q /tmp/templates.zip -d /tmp/godot-templates
+          mkdir -p "$HOME/.local/share/godot/export_templates/4.6.stable"
+          cp /tmp/godot-templates/templates/android_debug.apk "$HOME/.local/share/godot/export_templates/4.6.stable/"
+          cp /tmp/godot-templates/templates/android_release.apk "$HOME/.local/share/godot/export_templates/4.6.stable/"
+      - name: Build diagnostic probe and strip copies for APK
+        run: |
+          set -euxo pipefail
+          core="$(find core-artifact -type f -name libmain.so -print -quit)"
+          test -n "$core"
+          cp "$core" labs/lean-core/project/bin/libfootball_core.so
+          cd labs/lean-core
+          scons ANDROID_HOME= platform=android arch=arm64 target=template_debug android_api_level=28 -j 4 project/bin/libembedded_probe.so 2>&1 | tee build.log
+          mkdir -p unstripped
+          cp project/bin/*.so unstripped/
+          strip_tool="$ANDROID_NDK_ROOT/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-strip"
+          for lib in project/bin/*.so; do
+            before="$(stat -c%s "$lib")"
+            readelf --wide --dyn-syms "$lib" | awk 'NF>=8 && $7!="UND" {print $8}' | sort -u > before-symbols.txt
+            "$strip_tool" --strip-unneeded "$lib"
+            readelf --wide --dyn-syms "$lib" | awk 'NF>=8 && $7!="UND" {print $8}' | sort -u > after-symbols.txt
+            diff before-symbols.txt after-symbols.txt
+            printf '%s original=%s stripped=%s\n' "$lib" "$before" "$(stat -c%s "$lib")" | tee -a size-audit.txt
+          done
+          sha256sum project/bin/*.so > baseline-libraries.sha256
+      - uses: actions/upload-artifact@v4
+        with:
+          name: lean-unstripped-symbols
+          path: labs/lean-core/unstripped/*.so
+          if-no-files-found: error
+      - name: Preserve compiled Android libraries before export
+        uses: actions/upload-artifact@v4
+        with:
+          name: kickoff-native-binaries
+          path: |
+            labs/lean-core/project/bin/libembedded_probe.so
+            labs/lean-core/project/bin/libfootball_core.so
+          if-no-files-found: error
+      - name: Pack original runtime assets
+        run: |
+          set -euo pipefail
+          python3 scripts/prepare_android_native.py
+          python3 - <<'PY'
+          from pathlib import Path
+          from zipfile import ZipFile, ZIP_DEFLATED
+          from PIL import Image
+          from io import BytesIO
+          root=Path("data")
+          changes=[]
+          assert (root/"databases/default/database.sqlite").read_bytes()[:16] == b"SQLite format 3\x00"
+          with ZipFile("labs/lean-core/project/runtime.zip","w",ZIP_DEFLATED,compresslevel=3) as z:
+              count=0
+              for sub in ("databases","media","locale"):
+                  for p in sorted((root/sub).rglob("*")):
+                      if not p.is_file(): continue
+                      if p.stat().st_size<1024 and p.read_bytes().startswith(b"version https://git-lfs.github.com/spec/v1"):
+                          raise RuntimeError(str(p))
+                      name=p.relative_to(root).as_posix()
+                      # Only decorative legacy menu art, never kit/skin/pitch/animation assets.
+                      compact = name.startswith(("media/menu/backgrounds/","media/menu/controller/","media/menu/main/")) and p.suffix.lower() in (".png",".jpg",".jpeg")
+                      if compact:
+                          with Image.open(p) as im:
+                              im.thumbnail((512,512),Image.Resampling.LANCZOS)
+                              out=BytesIO()
+                              if p.suffix.lower()==".png":
+                                  im.save(out,format="PNG",optimize=True)
+                              else:
+                                  im.convert("RGB").save(out,format="JPEG",quality=78,optimize=True)
+                              data=out.getvalue()
+                          if len(data)<p.stat().st_size:
+                              z.writestr(name,data)
+                              changes.append((name,p.stat().st_size,len(data)))
+                          else: z.write(p,name)
+                      elif name.endswith(".orig") and name.startswith("media/menu/"):
+                          changes.append((name,p.stat().st_size,0))
+                          continue
+                      else: z.write(p,name)
+                      if sub=="locale": z.write(p,"data/"+name)
+                      count+=1
+              config='"context_x" "960"\n"context_y" "540"\n"context_fullscreen" "true"\n"debug" "true"\n"quick_start" "false"\n"menu_smoke_test_full_match" "true"\n"menu_smoke_quit_delay_ms" "60000"\n"graphics3d_frametime_ms" "16"\n'
+              config += '"embedded_skip_pitch_textures" "true"\n'
+              z.writestr("football.config",config)
+              z.writestr("data/football.config",config)
+              assert count>100
+          print("Runtime archive bytes:", Path("labs/lean-core/project/runtime.zip").stat().st_size)
+          report="\n".join(f"{name}: {before} -> {after}" for name,before,after in changes)
+          report+="\nTotal raw asset savings: "+str(sum(before-after for _,before,after in changes))
+          Path("labs/lean-core/asset-audit.txt").write_text(report)
+          print(report)
+          PY
+      - name: Export Godot APK
+        run: |
+          set -euxo pipefail
+          mkdir -p "$HOME/.config/godot" "$HOME/.android"
+          keytool -genkeypair -keystore "$HOME/.android/debug.keystore" -storepass android -keypass android -alias androiddebugkey -dname "CN=Horizon Embedded Lab" -keyalg RSA -keysize 2048 -validity 10000 -noprompt
+          java_dir="$(dirname "$(dirname "$(readlink -f "$(command -v javac)")")")"
+          printf '[gd_resource type="EditorSettings" format=3]\n\n[resource]\nexport/android/android_sdk_path = "%s"\nexport/android/java_sdk_path = "%s"\nexport/android/debug_keystore = "%s"\n' "$ANDROID_HOME" "$java_dir" "$HOME/.android/debug.keystore" > "$HOME/.config/godot/editor_settings-4.6.tres"
+          export GODOT_ANDROID_KEYSTORE_DEBUG_PATH="$HOME/.android/debug.keystore"
+          export GODOT_ANDROID_KEYSTORE_DEBUG_USER=androiddebugkey
+          export GODOT_ANDROID_KEYSTORE_DEBUG_PASSWORD=android
+          cd labs/lean-core
+          godot=Godot_v4.6-stable_linux.x86_64
+          # Import with the extension descriptor temporarily absent: editor must not load ARM code.
+          mv project/bin/probe.gdextension probe.gdextension.staged
+          trap 'mv -f probe.gdextension.staged project/bin/probe.gdextension 2>/dev/null || true' EXIT
+          "$godot" --headless --path project --editor --import --quit 2>&1 | tee import.log
+          mv probe.gdextension.staged project/bin/probe.gdextension
+          trap - EXIT
+          # Register the Android-only descriptor for the exporter (no Linux library needed).
+          mkdir -p project/.godot
+          printf 'res://bin/probe.gdextension\n' > project/.godot/extension_list.cfg
+          "$godot" --headless --verbose --path project --export-debug Android "$PWD/Horizon-Lean-Core-0.3.1.apk" 2>&1 | tee export.log
+          test -s Horizon-Lean-Core-0.3.1.apk
+          python3 - <<'PY'
+          from zipfile import ZipFile
+          with ZipFile("Horizon-Lean-Core-0.3.1.apk") as z:
+              for path in ("lib/arm64-v8a/libembedded_probe.so","lib/arm64-v8a/libfootball_core.so"):
+                  assert path in z.namelist(), path
+              assert any(x.endswith('/runtime.zip') for x in z.namelist()), 'runtime asset missing'
+              assert z.testzip() is None
+              print("Both native libraries packaged; APK bytes verified")
+          PY
+          "$ANDROID_HOME/build-tools/35.0.1/apksigner" verify --verbose Horizon-Lean-Core-0.3.1.apk
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Horizon-Lean-Core-0.3.1-APK
+          path: labs/lean-core/Horizon-Lean-Core-0.3.1.apk
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: kickoff-diagnostics
+          path: |
+            labs/lean-core/*.log
+            labs/lean-core/*-elf.txt
+            labs/lean-core/core-*.txt
+            labs/lean-core/size-audit.txt
+            labs/lean-core/asset-audit.txt
+            labs/lean-core/baseline-libraries.sha256
+          if-no-files-found: warn
