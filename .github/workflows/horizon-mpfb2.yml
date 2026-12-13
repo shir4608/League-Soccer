@@ -319,18 +319,30 @@ jobs:
           # Keep only genuine source textures, no replacement procedural hair cap.
           accessories=[]
           asset_records=[]
+          fitting_sources=[]
+          C=resolve('mpfb.services.clothesservice','ClothesService')
+          Mhclo=resolve('mpfb.entities.clothes.mhclo','Mhclo')
           for stem,kind in [('short02','Hair'),('eyebrow002','Eyebrows'),('eyelashes01','Eyelashes')]:
               p=locate(stem,'.mhclo')
               obj=H.add_mhclo_asset(str(p),human,asset_type=kind,subdiv_levels=0,material_type='GAMEENGINE',set_up_rigging=False)
               assert obj and obj.type=='MESH' and len(obj.data.vertices)>0
               accessories.append(obj)
+              mapping=Mhclo()
+              mapping.load(str(p))
+              mapping.clothes=obj
+              assert len(mapping.verts)==len(obj.data.vertices),(stem,len(mapping.verts),len(obj.data.vertices))
+              fitting_sources.append((obj,mapping))
               asset_records.append({'name':stem,'type':kind,'license':'CC0','author':'makehuman_system','source':'https://static.makehumancommunity.org/assets/assetpacks/makehuman_system_assets.html'})
           # Evaluate the official fitter for every one of the 83 exported morphs.
           # Record shapes in independent meshes so Blender parenting never leaks into GLB.
           def snapshot(obj):
               bpy.context.view_layer.update()
               return [human.matrix_world.inverted() @ obj.matrix_world @ v.co for v in obj.data.vertices]
-          H.refit(human)
+          def refit_official_assets():
+              for obj,mapping in fitting_sources:
+                  C.fit_clothes_to_human(obj,human,mhclo=mapping,set_parent=False)
+              bpy.context.view_layer.update()
+          refit_official_assets()
           fitted=[]
           for obj,rec in zip(accessories,asset_records):
               dst=obj.copy()
@@ -350,7 +362,7 @@ jobs:
           for name in exported:
               keys[name].value=1
               bpy.context.view_layer.update()
-              H.refit(human)
+              refit_official_assets()
               for src,dst,neutral in fitted:
                   pts=snapshot(src)
                   assert len(pts)==len(neutral)
@@ -358,7 +370,7 @@ jobs:
                   for v,p in zip(sk.data,pts): v.co=p
                   sk.value=0
               keys[name].value=0
-          H.refit(human)
+          refit_official_assets()
           # Mature athletic reference, modest asymmetric details rather than perfect symmetry.
           preset={'head-scale-horiz':.18,'head-scale-depth':.08,'head-scale-vert':-.10,
                   'chin-width':.42,'chin-height':.14,'chin-bones':.30,
