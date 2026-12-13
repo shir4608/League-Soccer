@@ -1,0 +1,79 @@
+name: Horizon Character Foundry 0.5.1
+on:
+  push:
+    branches: [godot-bridge-lab]
+    paths:
+      - 'labs/character-foundry/**'
+      - '.github/workflows/character-foundry.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  package:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - name: Fetch pinned CC0/MIT assets and verify exact Git blob IDs
+        run: |
+          set -euxo pipefail
+          cd labs/character-foundry/project
+          mkdir -p assets
+          base=https://raw.githubusercontent.com/andrewRowlinson/soccerviewer/11519e383f0d2688e1b61bb595245be27a8179a6
+          curl -fL --retry 3 "$base/match/assets/player.glb" -o assets/player.glb
+          curl -fL --retry 3 "$base/match/assets/clips.glb" -o assets/clips.glb
+          test "$(git hash-object assets/player.glb)" = efb9eb21e99e5ae2fb91c184ad52066e7106790e
+          test "$(git hash-object assets/clips.glb)" = 7b5c56487eed09f35b96c61bd131c889b0ad163d
+          curl -fL "$base/LICENSE" -o assets/UPSTREAM-LICENSE.txt
+          curl -fL "$base/THIRD_PARTY_NOTICES.md" -o assets/THIRD_PARTY_NOTICES.md
+      - name: Install Godot
+        run: |
+          set -euxo pipefail
+          wget -q https://github.com/godotengine/godot-builds/releases/download/4.6-stable/Godot_v4.6-stable_linux.x86_64.zip -O /tmp/godot.zip
+          unzip -q /tmp/godot.zip -d /tmp/godot
+          chmod +x /tmp/godot/Godot_v4.6-stable_linux.x86_64
+          echo "/tmp/godot" >> "$GITHUB_PATH"
+      - name: Import and run structural smoke test
+        run: |
+          set -euxo pipefail
+          cd labs/character-foundry/project
+          Godot_v4.6-stable_linux.x86_64 --headless --editor --import --path . --quit 2>&1 | tee ../import.log
+          Godot_v4.6-stable_linux.x86_64 --headless --path . --quit-after 120 -- --smoke 2>&1 | tee ../smoke.log
+          grep -F 'FOUNDRY_VALIDATION true' ../smoke.log
+          if grep -E 'SCRIPT ERROR|Parse Error|FOUNDRY VALIDATION FAILED' ../import.log ../smoke.log; then exit 1; fi
+      - name: Package standalone Godot project
+        run: |
+          cd labs/character-foundry/project
+          zip -qr ../Horizon-Character-Foundry-0.5.1-Godot.zip . -x '.godot/*' '*.import'
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Horizon-Character-Foundry-0.5.1-Godot
+          path: labs/character-foundry/Horizon-Character-Foundry-0.5.1-Godot.zip
+      - name: Install Android export templates
+        run: |
+          set -euxo pipefail
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "platforms;android-35" "build-tools;35.0.1"
+          wget -q https://github.com/godotengine/godot-builds/releases/download/4.6-stable/Godot_v4.6-stable_export_templates.tpz -O /tmp/templates.zip
+          unzip -q /tmp/templates.zip -d /tmp/godot-templates
+          mkdir -p "$HOME/.local/share/godot/export_templates/4.6.stable"
+          cp /tmp/godot-templates/templates/android_debug.apk "$HOME/.local/share/godot/export_templates/4.6.stable/"
+          cp /tmp/godot-templates/templates/android_release.apk "$HOME/.local/share/godot/export_templates/4.6.stable/"
+          mkdir -p "$HOME/.android"
+          if [ ! -f "$HOME/.android/debug.keystore" ]; then keytool -genkeypair -keystore "$HOME/.android/debug.keystore" -storepass android -alias androiddebugkey -keypass android -keyalg RSA -keysize 2048 -validity 10000 -dname "CN=Android Debug,O=Android,C=US"; fi
+          mkdir -p "$HOME/.config/godot"
+          printf 'export/android/android_sdk_path = "%s"\nexport/android/debug_keystore = "%s/.android/debug.keystore"\nexport/android/debug_keystore_user = "androiddebugkey"\nexport/android/debug_keystore_pass = "android"\n' "$ANDROID_HOME" "$HOME" > "$HOME/.config/godot/editor_settings-4.6.tres"
+      - name: Export APK
+        run: |
+          set -euxo pipefail
+          cd labs/character-foundry/project
+          Godot_v4.6-stable_linux.x86_64 --headless --path . --export-debug Android ../Horizon-Character-Foundry-0.5.1.apk 2>&1 | tee ../export.log
+          test -s ../Horizon-Character-Foundry-0.5.1.apk
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Horizon-Character-Foundry-0.5.1-APK
+          path: labs/character-foundry/Horizon-Character-Foundry-0.5.1.apk
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: character-foundry-diagnostics
+          path: labs/character-foundry/*.log
