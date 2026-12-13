@@ -1,0 +1,297 @@
+name: Horizon Sculpt 01 - Native Character
+on:
+  push:
+    branches: [horizon-blender-lab]
+    paths: ['.github/workflows/horizon-sculpt-01.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+jobs:
+  sculpt:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: horizon-native-rig-reconstruction
+          run-id: 49158635577
+          github-token: ${{ github.token }}
+          path: verified
+      - name: Install Blender
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y blender python3-numpy
+      - name: Sculpt the original continuous surfaces
+        run: |
+          mkdir -p sculpt-review
+          cat >/tmp/sculpt.py <<'PY'
+          import bpy, math, json, hashlib, struct
+          from pathlib import Path
+          from mathutils import Vector
+          from collections import defaultdict
+          out=Path.cwd()/'sculpt-review'
+          src=Path('verified/native-rig-master.blend')
+          bpy.ops.wm.open_mainfile(filepath=str(src.resolve()))
+          rig=bpy.data.objects['NativePlayer']
+          rig.animation_data.action=None
+          for t in rig.animation_data.nla_tracks:t.mute=True
+          rig.location=(0,0,0)
+          for b in rig.pose.bones:b.matrix_basis.identity()
+          bpy.context.view_layer.update()
+          original=[o for o in bpy.context.scene.objects if o.type=='MESH' and o.parent==rig]
+          assert len(original)==12
+          names=[b.name for b in rig.data.bones]
+          assert len(names)==13
+          rest_matrices={b.name:[list(r) for r in b.matrix_local] for b in rig.data.bones}
+          action_names=sorted(a.name for a in bpy.data.actions)
+          source_hash=hashlib.sha256(src.read_bytes()).hexdigest()
+          def index(o):return int(o.name.split()[-1])
+          original.sort(key=index)
+          def G(x,m,s):return math.exp(-((x-m)/s)**2)
+          def smooth(a,b,x):
+              t=max(0.,min(1.,(x-a)/(b-a)));return t*t*(3-2*t)
+          # Preserve the engine's part boundaries and bone weights. Subdivision interpolates
+          # existing weights; no nearest-surface graft, no alternate human base.
+          def subdivide(ob,level):
+              bpy.ops.object.select_all(action='DESELECT')
+              ob.select_set(True);bpy.context.view_layer.objects.active=ob
+              arm=next(m for m in ob.modifiers if m.type=='ARMATURE')
+              arm_name=arm.name
+              sub=ob.modifiers.new('Native surface refinement','SUBSURF')
+              sub.subdivision_type='SIMPLE';sub.levels=level
+              bpy.ops.object.modifier_move_up(modifier=sub.name)
+              bpy.ops.object.modifier_apply(modifier=sub.name)
+              assert ob.modifiers.get(arm_name)
+              mesh=ob.data
+              adj=[set() for _ in mesh.vertices];edge_count=defaultdict(int)
+              for p in mesh.polygons:
+                  for a,b in p.edge_keys:
+                      k=tuple(sorted((a,b)));edge_count[k]+=1
+                      adj[a].add(b);adj[b].add(a)
+              fixed={i for e,n in edge_count.items() if n==1 for i in e}
+              # Smooth the coarse triangular topology without shrinking open seams.
+              # Taubin passes retain volume better than a pure Laplacian.
+              for _ in range(7 if level==4 else 5):
+                  for fac in (.47,-.45):
+                      positions=[v.co.copy() for v in mesh.vertices]
+                      for i,v in enumerate(mesh.vertices):
+                          if i in fixed or not adj[i]:continue
+                          avg=sum((positions[j] for j in adj[i]),Vector())/len(adj[i])
+                          v.co=positions[i]+fac*(avg-positions[i])
+              return fixed
+          def mat(name,rough):
+              m=bpy.data.materials.new(name);m.use_nodes=True
+              n=m.node_tree.nodes;p=n.get('Principled BSDF')
+              a=n.new('ShaderNodeVertexColor');a.layer_name='SculptColor'
+              m.node_tree.links.new(a.outputs['Color'],p.inputs['Base Color'])
+              p.inputs['Roughness'].default_value=rough
+              return m
+          skinmat=mat('Skin - restrained stylized tones',.71)
+          kitmat=mat('Football textile and leather',.82)
+          skin=(.39,.226,.147)
+          jersey=(.024,.119,.119)
+          shorts=(.021,.031,.043)
+          sock=(.025,.085,.091)
+          boot=(.027,.030,.034)
+          sole=(.055,.060,.065)
+          hair=(.052,.034,.024)
+          def mix(a,b,t):return tuple(x*(1-t)+y*t for x,y in zip(a,b))
+          def shade(c,f):return tuple(max(0.,min(1.,v*f)) for v in c)
+          def face_values(x,y,z):
+              # Sculpt into the existing head surface. All dimensions are metres.
+              # Front of the original model is -Y; use a front-facing mask to avoid
+              # projecting features onto the back of the skull.
+              ax=abs(x); front=smooth(.060,.115,-y)
+              # Sculpt cranial planes, recessed sockets, nose, cheek and lip volumes.
+              eyes=G(ax,.037,.024)*G(z,1.842,.016)
+              brow=G(ax,.035,.027)*G(z,1.864,.010)
+              cheek=G(ax,.050,.026)*G(z,1.812,.022)
+              bridge=G(x,.001,.015)*G(z,1.837,.035)
+              tip=G(x,.003,.018)*G(z,1.799,.013)
+              wings=G(ax,.016,.010)*G(z,1.791,.009)
+              phil=G(x,.002,.010)*G(z,1.775,.009)
+              upper=G(x,0,.032)*G(z,1.765,.006)
+              lower=G(x,0,.030)*G(z,1.752,.006)
+              crease=G(x,0,.034)*G(z,1.759,.0028)
+              chin=G(x,0,.034)*G(z,1.729,.013)
+              depth=.014*eyes-.007*brow-.006*cheek-.014*bridge-.024*tip-.010*wings+.004*phil-.006*upper-.007*lower+.004*crease-.005*chin
+              # The head has no original ear detail; form an auricle relief from its side.
+              ear_mask=G(y,-.024,.027)*G(z,1.821,.030)*smooth(.060,.080,ax)
+              ear_inner=G(y,-.030,.011)*G(z,1.821,.019)*smooth(.060,.080,ax)
+              # Subtle jaw breadth and left-right asymmetry rather than an idealized face.
+              jaw=.006*G(z,1.743,.027)*smooth(.021,.059,ax)
+              delta_x=(1 if x>=0 else -1)*(jaw+.014*ear_mask-.007*ear_inner)
+              delta_x+=.0015*front*G(z,1.795,.050)
+              c=skin
+              c=shade(c,1-.12*eyes-.10*G(ax,.066,.018)*G(z,1.80,.036))
+              c=mix(c,(.46,.235,.18),.25*front*cheek)
+              c=mix(c,(.22,.095,.071),.60*front*G(x,0,.033)*G(z,1.759,.005))
+              c=mix(c,(.075,.037,.027),.75*front*G(ax,.013,.005)*G(z,1.788,.003))
+              # Almond-shaped eye colour lies on the sculpted eyelid surface, not
+              # detached spheres. This is an initial stylized painted eye pass.
+              dx=(ax-.037)/.0175
+              dz=(z-(1.842+.003*dx))/.0065
+              almond=dx*dx+abs(dz)*1.05
+              eye=(1-smooth(.75,1.10,almond))*front
+              if eye>0:
+                  e=(.60,.59,.53)
+                  iris=G(ax,.037,.0055)*G(z,1.842,.008)
+                  e=mix(e,(.095,.073,.046),smooth(.24,.8,iris))
+                  pupil=G(ax,.037,.0028)*G(z,1.842,.0042)
+                  e=mix(e,(.019,.016,.014),smooth(.23,.8,pupil))
+                  c=mix(c,e,eye)
+              lid=G(almond,1.0,.19)*front
+              c=mix(c,(.155,.075,.052),.7*lid)
+              browline=1.864+.004*(1-((ax-.037)/.025)**2)
+              eyebrows=G(z,browline,.0035)*G(ax,.037,.021)*front
+              c=mix(c,hair,.93*eyebrows)
+              # Cropped dark textured hair sculpted from the native scalp itself.
+              # Hairline curves upward at the temples, avoiding a straight painted cap.
+              line=1.891+.012*G(ax,.062,.021)-.004*G(x,-.020,.024)
+              hairfront=smooth(line-.003,line+.003,z)
+              hairback=smooth(1.816,1.837,z)
+              scalp=mix((hairback,)*3,(hairfront,)*3,front)[0]
+              strand=.5+.5*math.sin(190*x+70*y+12*math.sin(20*z))
+              c=mix(c,shade(hair,.85+.25*strand),scalp)
+              radial=Vector((x,y+.047,(z-1.825)*.8))
+              radial=radial.normalized() if radial.length>1e-8 else Vector((0,0,1))
+              hairoffset=radial*(.004+.003*strand)*scalp
+              return Vector((delta_x,depth*front,0))+hairoffset,c
+          stats=[]
+          for ob in original:
+              part=index(ob)
+              # Head receives higher density for readable features.
+              before=len(ob.data.vertices)
+              fixed=subdivide(ob,4 if part==8 else 2)
+              mesh=ob.data
+              mesh.materials.clear();mesh.materials.append(skinmat if part in (1,5,6,7,8) else kitmat)
+              colors=mesh.color_attributes.new(name='SculptColor',type='FLOAT_COLOR',domain='POINT')
+              for i,v in enumerate(mesh.vertices):
+                  x,y,z=v.co
+                  p=v.co.copy()
+                  if part==8:
+                      delta,c=face_values(x,y,z)
+                      if i not in fixed:
+                          # Keep collar seam and neck attachment exactly in place.
+                          v.co+=delta*smooth(1.67,1.72,z)
+                  elif part==11:
+                      # Athletic shoulder/chest, controlled waist taper and quad volume;
+                      # do not change original hip, knee, shoulder or elbow locations.
+                      c=mix(shorts,jersey,smooth(1.025,1.055,z))
+                      if i not in fixed:
+                          w=1+.032*G(z,1.48,.15)-.050*G(z,1.17,.13)
+                          v.co.x*=w
+                          v.co.y+=(-.007 if y<0 else .006)*G(z,1.43,.13)*G(x,0,.19)
+                          v.co.y+=.005*G(z,.83,.13)*(1 if y>0 else -1)
+                      collar=G(z,1.655,.012)*G(x,0,.085)
+                      c=mix(c,(.016,.034,.036),collar*.9)
+                      hem=G(z,1.048,.007)
+                      c=mix(c,(.016,.037,.038),hem*.8)
+                      seam=G(abs(x),.175,.008)*G(z,1.44,.19)
+                      c=mix(c,(.12,.26,.24),seam*.42)
+                  elif part in (6,7):
+                      c=skin
+                      if i not in fixed:
+                          # Only local forearm muscle fullness, no hand/arm replacement.
+                          side=1 if x>=0 else -1
+                          center=side*.153
+                          factor=1+.085*G(z,1.18,.075)-.025*G(z,1.045,.035)
+                          v.co.x=center+(x-center)*factor;v.co.y=y*factor
+                      c=shade(c,.91+.13*G(z,1.20,.17))
+                  elif part in (1,5):
+                      c=shade(skin,.88+.14*G(z,.57,.18))
+                  elif part in (9,10):
+                      c=sock
+                      c=mix(c,(.11,.22,.21),.8*G(z,.423,.008))
+                      c=shade(c,.94+.06*math.sin(z*280))
+                  elif part in (2,3):c=sole
+                  else:
+                      c=boot
+                      c=mix(c,(.14,.20,.20),.8*G(z,.066,.012)*G(y,-.06,.08))
+                  colors.data[i].color=(*c,1)
+              for p in mesh.polygons:p.use_smooth=True
+              # Normalize interpolated weights; record no orphan vertices.
+              for v in mesh.vertices:
+                  ws=[(g.group,g.weight) for g in v.groups if g.weight>1e-8]
+                  assert ws,(part,v.index)
+                  total=sum(w for _,w in ws)
+                  for j,w in ws:ob.vertex_groups[j].add([v.index],w/total,'REPLACE')
+              mesh.update()
+              stats.append({'part':part,'source_vertices':before,'sculpt_vertices':len(mesh.vertices),'triangles':sum(len(p.vertices)-2 for p in mesh.polygons),'protected_boundary_vertices':len(fixed)})
+          assert rest_matrices=={b.name:[list(r) for r in b.matrix_local] for b in rig.data.bones}
+          assert action_names==sorted(a.name for a in bpy.data.actions)
+          # Check all sampled action keys for finite vertices, extreme stretch and
+          # accidental changes in the original rig. This is not an artistic quality proof.
+          scene=bpy.context.scene
+          qa=[]
+          for a in bpy.data.actions:
+              rig.animation_data.action=a
+              for t in sorted({int(k.co.x) for fc in a.fcurves for k in fc.keyframe_points}):
+                  scene.frame_set(t);bpy.context.view_layer.update()
+                  dg=bpy.context.evaluated_depsgraph_get();maxlen=0
+                  for ob in original:
+                      ev=ob.evaluated_get(dg);me=ev.to_mesh()
+                      assert all(math.isfinite(c) for v in me.vertices for c in v.co)
+                      for e in me.edges:
+                          l=(me.vertices[e.vertices[0]].co-me.vertices[e.vertices[1]].co).length
+                          maxlen=max(maxlen,l)
+                      ev.to_mesh_clear()
+                  qa.append({'clip':a.name,'frame':t,'max_edge_m':maxlen})
+              rig.animation_data.action=None
+          def restpose():
+              rig.animation_data.action=None
+              rig.location=(0,0,0)
+              for b in rig.pose.bones:b.matrix_basis.identity()
+              bpy.context.view_layer.update()
+          restpose()
+          report={'source_run':49158635577,'master_sha256':source_hash,'bones_unchanged':True,'action_names_unchanged':True,'joints':names,'parts':stats,'vertices':sum(x['sculpt_vertices'] for x in stats),'triangles':sum(x['triangles'] for x in stats),'sampled_poses':len(qa),'pose_checks':qa,'limitations':['Procedural surface sculpt, not manually authored professional character art','Painted eye and hair details are a first pass','Original rest skeleton and skinning retained, visual deformation requires review','Original sampled animations only','Neutral fictional kit selected for this test','No game patch yet']}
+          (out/'report.json').write_text(json.dumps(report,indent=2))
+          bpy.ops.object.select_all(action='DESELECT');rig.select_set(True)
+          for ob in original:ob.select_set(True)
+          bpy.context.view_layer.objects.active=rig
+          bpy.ops.wm.save_as_mainfile(filepath=str(out/'horizon-sculpt-01.blend'))
+          for t in rig.animation_data.nla_tracks:t.mute=False
+          bpy.ops.export_scene.gltf(filepath=str(out/'horizon-sculpt-01.glb'),export_format='GLB',use_selection=True,export_animations=True,export_nla_strips=True)
+          for t in rig.animation_data.nla_tracks:t.mute=True
+          raw=(out/'horizon-sculpt-01.glb').read_bytes()
+          n=struct.unpack_from('<I',raw,12)[0];j=json.loads(raw[20:20+n])
+          report['exported_joints']=sorted({j['nodes'][i]['name'] for s in j.get('skins',[]) for i in s['joints']})
+          report['exported_clips']=[a.get('name') for a in j.get('animations',[])]
+          (out/'report.json').write_text(json.dumps(report,indent=2))
+          assert set(names)==set(report['exported_joints'])
+          assert set(action_names)==set(report['exported_clips'])
+          scene.render.engine='CYCLES';scene.cycles.device='CPU';scene.cycles.samples=64;scene.cycles.use_denoising=False
+          scene.render.resolution_percentage=100
+          scene.render.resolution_x=840;scene.render.resolution_y=1040
+          scene.world=bpy.data.worlds.new('Studio');scene.world.use_nodes=True
+          scene.world.node_tree.nodes['Background'].inputs[0].default_value=(.09,.11,.14,1)
+          scene.world.node_tree.nodes['Background'].inputs[1].default_value=.5
+          def aim(o,p):o.rotation_euler=(p-o.location).to_track_quat('-Z','Y').to_euler()
+          for name,loc,power,size in [('Key',(-2,-3,3),420,2),('Fill',(2,-2,2),190,2.5),('Rim',(1,2,3),270,1.6)]:
+              d=bpy.data.lights.new(name,'AREA');d.energy=power;d.size=size
+              o=bpy.data.objects.new(name,d);scene.collection.objects.link(o);o.location=loc;aim(o,Vector((0,0,1.1)))
+          cam=bpy.data.objects.new('Camera',bpy.data.cameras.new('Camera'));scene.collection.objects.link(cam);scene.camera=cam
+          cam.data.type='ORTHO'
+          def render(name,angle,target,scale):
+              t=math.radians(angle);cam.location=target+Vector((math.sin(t)*4,-math.cos(t)*4,.08));aim(cam,target);cam.data.ortho_scale=scale
+              scene.render.filepath=str(out/(name+'.png'));bpy.ops.render.render(write_still=True)
+          restpose()
+          render('01-full-front',0,Vector((0,0,.97)),2.25)
+          render('02-full-three-quarter',35,Vector((0,0,.97)),2.25)
+          render('03-face-front',0,Vector((0,-.025,1.81)),.43)
+          render('04-face-three-quarter',38,Vector((0,-.025,1.81)),.43)
+          render('05-face-profile',90,Vector((0,-.025,1.81)),.43)
+          for a in bpy.data.actions:
+              if not ('sprint' in a.name or 'shot' in a.name):continue
+              rig.animation_data.action=a;scene.frame_set(round(sum(a.frame_range)/2));bpy.context.view_layer.update()
+              render('06-'+a.name.replace('/','-'),35,Vector((0,0,.92))+rig.location,2.4)
+          PY
+          python3 -m py_compile /tmp/sculpt.py
+          blender --background --python-exit-code 1 --python /tmp/sculpt.py
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: horizon-sculpt-01-review
+          path: sculpt-review/
+          retention-days: 14
