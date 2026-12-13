@@ -1,0 +1,127 @@
+name: Horizon First Kickoff 0.2.1 - start diagnostics
+on:
+  push:
+    branches: [godot-bridge-lab]
+    paths:
+      - 'labs/kickoff-diagnostic/**'
+      - '.github/workflows/first-kickoff-diagnostic.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+jobs:
+  package:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          lfs: true
+      - uses: actions/download-artifact@v4
+        with:
+          name: kickoff-native-binaries
+          path: native-artifact
+          github-token: ${{ github.token }}
+          run-id: 49081008591
+      - name: Install export toolchain
+        run: |
+          set -euxo pipefail
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "platforms;android-35" "build-tools;35.0.1"
+          wget -q https://github.com/godotengine/godot-builds/releases/download/4.6-stable/Godot_v4.6-stable_linux.x86_64.zip -O /tmp/godot.zip
+          unzip -q /tmp/godot.zip -d /tmp/godot
+          chmod +x /tmp/godot/Godot_v4.6-stable_linux.x86_64
+          echo "/tmp/godot" >> "$GITHUB_PATH"
+          wget -q https://github.com/godotengine/godot-builds/releases/download/4.6-stable/Godot_v4.6-stable_export_templates.tpz -O /tmp/templates.zip
+          unzip -q /tmp/templates.zip -d /tmp/godot-templates
+          mkdir -p "$HOME/.local/share/godot/export_templates/4.6.stable"
+          cp /tmp/godot-templates/templates/android_debug.apk "$HOME/.local/share/godot/export_templates/4.6.stable/"
+          cp /tmp/godot-templates/templates/android_release.apk "$HOME/.local/share/godot/export_templates/4.6.stable/"
+      - name: Restore exact tested native libraries
+        run: |
+          set -euxo pipefail
+          for lib in libembedded_probe.so libfootball_core.so; do
+            src="$(find native-artifact -type f -name "$lib" -print -quit)"
+            test -n "$src"
+            cp "$src" labs/kickoff-diagnostic/project/bin/
+          done
+          readelf -h labs/kickoff-diagnostic/project/bin/libfootball_core.so | grep AArch64
+      - name: Preserve compiled Android libraries before export
+        uses: actions/upload-artifact@v4
+        with:
+          name: kickoff-native-binaries
+          path: |
+            labs/kickoff-diagnostic/project/bin/libembedded_probe.so
+            labs/kickoff-diagnostic/project/bin/libfootball_core.so
+          if-no-files-found: error
+      - name: Pack original runtime assets
+        run: |
+          set -euo pipefail
+          python3 scripts/prepare_android_native.py
+          python3 - <<'PY'
+          from pathlib import Path
+          from zipfile import ZipFile, ZIP_DEFLATED
+          root=Path("data")
+          assert (root/"databases/default/database.sqlite").read_bytes()[:16] == b"SQLite format 3\x00"
+          with ZipFile("labs/kickoff-diagnostic/project/runtime.zip","w",ZIP_DEFLATED,compresslevel=3) as z:
+              count=0
+              for sub in ("databases","media","locale"):
+                  for p in sorted((root/sub).rglob("*")):
+                      if not p.is_file(): continue
+                      if p.stat().st_size<1024 and p.read_bytes().startswith(b"version https://git-lfs.github.com/spec/v1"):
+                          raise RuntimeError(str(p))
+                      name=p.relative_to(root).as_posix()
+                      z.write(p,name)
+                      if sub=="locale": z.write(p,"data/"+name)
+                      count+=1
+              config='"context_x" "960"\n"context_y" "540"\n"context_fullscreen" "true"\n"debug" "true"\n"quick_start" "false"\n"menu_smoke_test_full_match" "true"\n"menu_smoke_quit_delay_ms" "60000"\n"graphics3d_frametime_ms" "16"\n'
+              z.writestr("football.config",config)
+              z.writestr("data/football.config",config)
+              assert count>100
+          PY
+      - name: Export Godot APK
+        run: |
+          set -euxo pipefail
+          mkdir -p "$HOME/.config/godot" "$HOME/.android"
+          keytool -genkeypair -keystore "$HOME/.android/debug.keystore" -storepass android -keypass android -alias androiddebugkey -dname "CN=Horizon Embedded Lab" -keyalg RSA -keysize 2048 -validity 10000 -noprompt
+          java_dir="$(dirname "$(dirname "$(readlink -f "$(command -v javac)")")")"
+          printf '[gd_resource type="EditorSettings" format=3]\n\n[resource]\nexport/android/android_sdk_path = "%s"\nexport/android/java_sdk_path = "%s"\nexport/android/debug_keystore = "%s"\n' "$ANDROID_HOME" "$java_dir" "$HOME/.android/debug.keystore" > "$HOME/.config/godot/editor_settings-4.6.tres"
+          export GODOT_ANDROID_KEYSTORE_DEBUG_PATH="$HOME/.android/debug.keystore"
+          export GODOT_ANDROID_KEYSTORE_DEBUG_USER=androiddebugkey
+          export GODOT_ANDROID_KEYSTORE_DEBUG_PASSWORD=android
+          cd labs/kickoff-diagnostic
+          godot=Godot_v4.6-stable_linux.x86_64
+          # Import with the extension descriptor temporarily absent: editor must not load ARM code.
+          mv project/bin/probe.gdextension probe.gdextension.staged
+          trap 'mv -f probe.gdextension.staged project/bin/probe.gdextension 2>/dev/null || true' EXIT
+          "$godot" --headless --path project --editor --import --quit 2>&1 | tee import.log
+          mv probe.gdextension.staged project/bin/probe.gdextension
+          trap - EXIT
+          # Register the Android-only descriptor for the exporter (no Linux library needed).
+          mkdir -p project/.godot
+          printf 'res://bin/probe.gdextension\n' > project/.godot/extension_list.cfg
+          "$godot" --headless --verbose --path project --export-debug Android "$PWD/Horizon-First-Kickoff-0.2.1.apk" 2>&1 | tee export.log
+          test -s Horizon-First-Kickoff-0.2.1.apk
+          python3 - <<'PY'
+          from zipfile import ZipFile
+          with ZipFile("Horizon-First-Kickoff-0.2.1.apk") as z:
+              for path in ("lib/arm64-v8a/libembedded_probe.so","lib/arm64-v8a/libfootball_core.so"):
+                  assert path in z.namelist(), path
+              assert any(x.endswith('/runtime.zip') for x in z.namelist()), 'runtime asset missing'
+              assert z.testzip() is None
+              print("Both native libraries packaged; APK bytes verified")
+          PY
+          "$ANDROID_HOME/build-tools/35.0.1/apksigner" verify --verbose Horizon-First-Kickoff-0.2.1.apk
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Horizon-First-Kickoff-0.2.1-APK
+          path: labs/kickoff-diagnostic/Horizon-First-Kickoff-0.2.1.apk
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: kickoff-diagnostics
+          path: |
+            labs/kickoff-diagnostic/*.log
+            labs/kickoff-diagnostic/*-elf.txt
+            labs/kickoff-diagnostic/core-*.txt
+          if-no-files-found: warn
