@@ -1,0 +1,186 @@
+name: Horizon Animation Lab 0.4.1
+on:
+  push:
+    branches: [godot-bridge-lab]
+    paths:
+      - 'labs/animation-lab/**'
+      - '.github/workflows/animation-lab.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+jobs:
+  package:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          lfs: true
+      - uses: actions/download-artifact@v4
+        with:
+          name: kickoff-native-binaries
+          path: core-artifact
+          run-id: 49094616937
+          github-token: ${{ github.token }}
+      - name: Install export toolchain
+        run: |
+          set -euxo pipefail
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "platforms;android-35" "build-tools;35.0.1" "ndk;27.2.12479018"
+          echo "ANDROID_NDK_ROOT=$ANDROID_HOME/ndk/27.2.12479018" >> "$GITHUB_ENV"
+          echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/27.2.12479018" >> "$GITHUB_ENV"
+          python3 -m pip install --break-system-packages scons==4.8.1 pillow
+          wget -q https://github.com/godotengine/godot-builds/releases/download/4.6-stable/Godot_v4.6-stable_linux.x86_64.zip -O /tmp/godot.zip
+          unzip -q /tmp/godot.zip -d /tmp/godot
+          chmod +x /tmp/godot/Godot_v4.6-stable_linux.x86_64
+          echo "/tmp/godot" >> "$GITHUB_PATH"
+          wget -q https://github.com/godotengine/godot-builds/releases/download/4.6-stable/Godot_v4.6-stable_export_templates.tpz -O /tmp/templates.zip
+          unzip -q /tmp/templates.zip -d /tmp/godot-templates
+          mkdir -p "$HOME/.local/share/godot/export_templates/4.6.stable"
+          cp /tmp/godot-templates/templates/android_debug.apk "$HOME/.local/share/godot/export_templates/4.6.stable/"
+          cp /tmp/godot-templates/templates/android_release.apk "$HOME/.local/share/godot/export_templates/4.6.stable/"
+      - name: Reuse exact device-tested 0.4.0 native binaries
+        run: |
+          set -euxo pipefail
+          mkdir -p labs/animation-lab/project/bin
+          for lib in libembedded_probe.so libfootball_core.so; do
+            source="$(find core-artifact -type f -name "$lib" -print -quit)"
+            test -n "$source"
+            cp "$source" "labs/animation-lab/project/bin/$lib"
+            cmp "$source" "labs/animation-lab/project/bin/$lib"
+          done
+          sha256sum labs/animation-lab/project/bin/*.so | tee labs/animation-lab/baseline-libraries.sha256
+          readelf --wide --dyn-syms labs/animation-lab/project/bin/libfootball_core.so > labs/animation-lab/core-symbols.txt
+          grep -E '[[:space:]]football_embedded_pose$' labs/animation-lab/core-symbols.txt
+      - uses: actions/upload-artifact@v4
+        with:
+          name: kickoff-native-binaries
+          path: labs/animation-lab/project/bin/*.so
+          if-no-files-found: error
+      - name: Pack original runtime assets
+        run: |
+          set -euo pipefail
+          python3 scripts/prepare_android_native.py
+          python3 - <<'PY'
+          from pathlib import Path
+          from zipfile import ZipFile, ZIP_DEFLATED
+          from PIL import Image
+          from io import BytesIO
+          root=Path("data")
+          changes=[]
+          assert (root/"databases/default/database.sqlite").read_bytes()[:16] == b"SQLite format 3\x00"
+          with ZipFile("labs/animation-lab/project/runtime.zip","w",ZIP_DEFLATED,compresslevel=3) as z:
+              count=0
+              for sub in ("databases","media","locale"):
+                  for p in sorted((root/sub).rglob("*")):
+                      if not p.is_file(): continue
+                      if p.stat().st_size<1024 and p.read_bytes().startswith(b"version https://git-lfs.github.com/spec/v1"):
+                          raise RuntimeError(str(p))
+                      name=p.relative_to(root).as_posix()
+                      # Only decorative legacy menu art, never kit/skin/pitch/animation assets.
+                      compact = name.startswith(("media/menu/backgrounds/","media/menu/controller/","media/menu/main/")) and p.suffix.lower() in (".png",".jpg",".jpeg")
+                      if compact:
+                          with Image.open(p) as im:
+                              im.thumbnail((512,512),Image.Resampling.LANCZOS)
+                              out=BytesIO()
+                              if p.suffix.lower()==".png":
+                                  im.save(out,format="PNG",optimize=True)
+                              else:
+                                  im.convert("RGB").save(out,format="JPEG",quality=78,optimize=True)
+                              data=out.getvalue()
+                          if len(data)<p.stat().st_size:
+                              z.writestr(name,data)
+                              changes.append((name,p.stat().st_size,len(data)))
+                          else: z.write(p,name)
+                      elif name.endswith(".orig") and name.startswith("media/menu/"):
+                          changes.append((name,p.stat().st_size,0))
+                          continue
+                      else: z.write(p,name)
+                      if sub=="locale": z.write(p,"data/"+name)
+                      count+=1
+              config='"context_x" "960"\n"context_y" "540"\n"context_fullscreen" "true"\n"debug" "true"\n"quick_start" "false"\n"menu_smoke_test_full_match" "true"\n"menu_smoke_quit_delay_ms" "60000"\n"graphics3d_frametime_ms" "16"\n'
+              config += '"embedded_skip_pitch_textures" "true"\n'
+              z.writestr("football.config",config)
+              z.writestr("data/football.config",config)
+              assert count>100
+          print("Runtime archive bytes:", Path("labs/animation-lab/project/runtime.zip").stat().st_size)
+          report="\n".join(f"{name}: {before} -> {after}" for name,before,after in changes)
+          report+="\nTotal raw asset savings: "+str(sum(before-after for _,before,after in changes))
+          Path("labs/animation-lab/asset-audit.txt").write_text(report)
+          print(report)
+          PY
+      - name: Import pinned original player asset and license
+        run: |
+          set -euxo pipefail
+          dir=labs/animation-lab/project/assets
+          mkdir -p "$dir"
+          upstream=https://raw.githubusercontent.com/andrewRowlinson/soccerviewer/11519e383f0d2688e1b61bb595245be27a8179a6
+          curl -fL "$upstream/match/assets/clips.glb" -o "$dir/clips.glb"
+          curl -fL "$upstream/LICENSE" -o "$dir/LICENSE.txt"
+          curl -fL "$upstream/THIRD_PARTY_NOTICES.md" -o "$dir/THIRD_PARTY_NOTICES.txt"
+          python3 - <<'PY'
+          import struct,json
+          from pathlib import Path
+          p=Path("labs/animation-lab/project/assets/clips.glb")
+          data=p.read_bytes()
+          assert data[:4]==b"glTF"
+          size,kind=struct.unpack_from("<II",data,12)
+          assert kind==0x4E4F534A
+          j=json.loads(data[20:20+size])
+          names=[n.get("name","") for n in j["nodes"]]
+          for name in ("body","middle","neck","left_shoulder","left_elbow","right_shoulder","right_elbow","left_thigh","left_knee","left_ankle","right_thigh","right_knee","right_ankle"):
+              assert any(n.lower().endswith(name) for n in names),name
+          assert j.get("skins") and j.get("meshes")
+          print("Original skinned GLB validated:",len(data),"bytes",names)
+          PY
+      - name: Export Godot APK
+        run: |
+          set -euxo pipefail
+          mkdir -p "$HOME/.config/godot" "$HOME/.android"
+          keytool -genkeypair -keystore "$HOME/.android/debug.keystore" -storepass android -keypass android -alias androiddebugkey -dname "CN=Horizon Embedded Lab" -keyalg RSA -keysize 2048 -validity 10000 -noprompt
+          java_dir="$(dirname "$(dirname "$(readlink -f "$(command -v javac)")")")"
+          printf '[gd_resource type="EditorSettings" format=3]\n\n[resource]\nexport/android/android_sdk_path = "%s"\nexport/android/java_sdk_path = "%s"\nexport/android/debug_keystore = "%s"\n' "$ANDROID_HOME" "$java_dir" "$HOME/.android/debug.keystore" > "$HOME/.config/godot/editor_settings-4.6.tres"
+          export GODOT_ANDROID_KEYSTORE_DEBUG_PATH="$HOME/.android/debug.keystore"
+          export GODOT_ANDROID_KEYSTORE_DEBUG_USER=androiddebugkey
+          export GODOT_ANDROID_KEYSTORE_DEBUG_PASSWORD=android
+          cd labs/animation-lab
+          godot=Godot_v4.6-stable_linux.x86_64
+          # Import with the extension descriptor temporarily absent: editor must not load ARM code.
+          mv project/bin/probe.gdextension probe.gdextension.staged
+          trap 'mv -f probe.gdextension.staged project/bin/probe.gdextension 2>/dev/null || true' EXIT
+          "$godot" --headless --path project --editor --import --quit 2>&1 | tee import.log
+          if grep -E "Parse Error|SCRIPT ERROR" import.log; then exit 1; fi
+          mv probe.gdextension.staged project/bin/probe.gdextension
+          trap - EXIT
+          # Register the Android-only descriptor for the exporter (no Linux library needed).
+          mkdir -p project/.godot
+          printf 'res://bin/probe.gdextension\n' > project/.godot/extension_list.cfg
+          "$godot" --headless --verbose --path project --export-debug Android "$PWD/Horizon-Animation-Lab-0.4.1.apk" 2>&1 | tee export.log
+          test -s Horizon-Animation-Lab-0.4.1.apk
+          python3 - <<'PY'
+          from zipfile import ZipFile
+          with ZipFile("Horizon-Animation-Lab-0.4.1.apk") as z:
+              for path in ("lib/arm64-v8a/libembedded_probe.so","lib/arm64-v8a/libfootball_core.so"):
+                  assert path in z.namelist(), path
+              assert any(x.endswith('/runtime.zip') for x in z.namelist()), 'runtime asset missing'
+              assert z.testzip() is None
+              print("Both native libraries packaged; APK bytes verified")
+          PY
+          "$ANDROID_HOME/build-tools/35.0.1/apksigner" verify --verbose Horizon-Animation-Lab-0.4.1.apk
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Horizon-Animation-Lab-0.4.1-APK
+          path: labs/animation-lab/Horizon-Animation-Lab-0.4.1.apk
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: kickoff-diagnostics
+          path: |
+            labs/animation-lab/*.log
+            labs/animation-lab/*-elf.txt
+            labs/animation-lab/core-*.txt
+            labs/animation-lab/size-audit.txt
+            labs/animation-lab/asset-audit.txt
+            labs/animation-lab/baseline-libraries.sha256
+          if-no-files-found: warn
