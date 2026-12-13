@@ -1,0 +1,81 @@
+{
+  "schema": 1,
+  "base": "gameplayfootball-fullbody-v1",
+  "direction": "Stylized Athletic Realism",
+  "default_profile": "horizon_young_athlete",
+  "parameters": [
+    {
+      "id": "head_width",
+      "label": "Head width",
+      "min": -0.06,
+      "max": 0.09,
+      "default": 0.025,
+      "group": "face"
+    },
+    {
+      "id": "jaw_width",
+      "label": "Jaw width",
+      "min": -0.1,
+      "max": 0.07,
+      "default": -0.035,
+      "group": "face"
+    },
+    {
+      "id": "head_height",
+      "label": "Head height",
+      "min": -0.04,
+      "max": 0.05,
+      "default": 0.015,
+      "group": "face"
+    },
+    {
+      "id": "cheek_width",
+      "label": "Cheek width",
+      "min": -0.06,
+      "max": 0.07,
+      "default": 0.015,
+      "group": "face"
+    },
+    {
+      "id": "torso_width",
+      "label": "Torso width",
+      "min": -0.07,
+      "max": 0.07,
+      "default": -0.025,
+      "group": "body"
+    },
+    {
+      "id": "waist_width",
+      "label": "Waist width",
+      "min": -0.1,
+      "max": 0.06,
+      "default": -0.035,
+      "group": "body"
+    },
+    {
+      "id": "thigh_volume",
+      "label": "Thigh volume",
+      "min": -0.05,
+      "max": 0.08,
+      "default": 0.025,
+      "group": "body"
+    },
+    {
+      "id": "calf_volume",
+      "label": "Calf volume",
+      "min": -0.04,
+      "max": 0.08,
+      "default": 0.015,
+      "group": "body"
+    }
+  ],
+  "locked": [
+    "height",
+    "limb_length",
+    "joint_positions",
+    "eye_geometry",
+    "nose_detail",
+    "lip_detail"
+  ],
+  "notes": "Initial calibration values are provisional; base=all zero. No facial feature claims on the 60-vertex head. Profile values are fractions of local dimensions, not meters."
+}
