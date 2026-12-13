@@ -120,15 +120,7 @@ jobs:
               for alias in aliases: files.update(inventory.get(alias,{}))
               axes=defaultdict(dict)
               for name,p in files.items():
-                  m=re.match(r'^(.*)-(incr|decr)
-      - uses: actions/upload-artifact@v4
-        if: always()
-        with:
-          name: horizon-mpfb2-review
-          path: review/
-          if-no-files-found: warn
-          retention-days: 7
-,name)
+                  m=re.match(r'^(.*)-(incr|decr)$',name)
                   if not m: continue
                   axis,direction=m.groups()
                   # Prefer bilateral targets for the first face editor.
