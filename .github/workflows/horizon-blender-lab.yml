@@ -17,8 +17,9 @@ jobs:
       - name: Install Blender
         run: |
           sudo apt-get update
-          sudo apt-get install -y blender
+          sudo apt-get install -y blender python3-numpy
           blender --version
+          blender --background --python-exit-code 1 --python-expr "import numpy; print('NumPy:', numpy.__version__)"
       - name: Prepare art lab
         run: |
           mkdir -p horizon_art_lab/output
