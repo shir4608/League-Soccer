@@ -122,13 +122,13 @@ jobs:
         run: |
           set -euo pipefail
           cat > lab/AndroidManifest.xml <<'XML'
-          <manifest xmlns:android="http://schemas.android.com/apk/res/android" package="com.soccerhype.live" android:versionCode="5" android:versionName="0.5-live">
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android" package="com.soccerhype.live" android:versionCode="6" android:versionName="0.6-live">
             <uses-sdk android:minSdkVersion="28" android:targetSdkVersion="34"/>
             <uses-permission android:name="android.permission.INTERNET"/>
             <uses-permission android:name="android.permission.FOREGROUND_SERVICE"/>
             <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE"/>
             <uses-permission android:name="android.permission.POST_NOTIFICATIONS"/>
-            <application android:label="Soccer Hype League Live" android:allowBackup="false" android:extractNativeLibs="true" android:theme="@android:style/Theme.Material.NoActionBar">
+            <application android:label="Soccer Hype League Live #6" android:allowBackup="false" android:extractNativeLibs="true" android:theme="@android:style/Theme.Material.NoActionBar">
               <activity android:name=".LauncherActivity" android:screenOrientation="portrait" android:exported="true">
                 <intent-filter>
                   <action android:name="android.intent.action.MAIN"/>
@@ -169,7 +169,7 @@ jobs:
                   int pad = (int)(24 * getResources().getDisplayMetrics().density);
                   root.setPadding(pad,pad,pad,pad);
                   TextView title = new TextView(this);
-                  title.setText("LEAGUE LIVE / GODOT TEST");
+                  title.setText("LEAGUE LIVE / BUILD #6");
                   title.setTextSize(24);
                   root.addView(title);
                   status = new TextView(this);
@@ -497,17 +497,17 @@ jobs:
           PY
           "$tools/zipalign" -f -P 16 4 lab/unsigned.apk lab/aligned.apk
           keytool -genkeypair -keystore lab/debug.keystore -storepass android -keypass android -alias androiddebugkey -dname "CN=Soccer Hype Lab,O=Development,C=US" -keyalg RSA -keysize 2048 -validity 10000 -noprompt
-          "$tools/apksigner" sign --ks lab/debug.keystore --ks-pass pass:android --key-pass pass:android --out lab/Soccer-Hype-League-Live.apk lab/aligned.apk
-          "$tools/apksigner" verify --verbose lab/Soccer-Hype-League-Live.apk | tee lab/signature.txt
-          "$tools/aapt" dump badging lab/Soccer-Hype-League-Live.apk | tee lab/apk-info.txt
+          "$tools/apksigner" sign --ks lab/debug.keystore --ks-pass pass:android --key-pass pass:android --out lab/Soccer-Hype-League-Live-Build6.apk lab/aligned.apk
+          "$tools/apksigner" verify --verbose lab/Soccer-Hype-League-Live-Build6.apk | tee lab/signature.txt
+          "$tools/aapt" dump badging lab/Soccer-Hype-League-Live-Build6.apk | tee lab/apk-info.txt
           grep -q 'arm64-v8a' lab/apk-info.txt
           grep -q 'com.soccerhype.live.LauncherActivity' lab/apk-info.txt
-          "$tools/aapt" dump xmltree lab/Soccer-Hype-League-Live.apk AndroidManifest.xml > lab/manifest-info.txt
-          ls -lh lab/Soccer-Hype-League-Live.apk
+          "$tools/aapt" dump xmltree lab/Soccer-Hype-League-Live-Build6.apk AndroidManifest.xml > lab/manifest-info.txt
+          ls -lh lab/Soccer-Hype-League-Live-Build6.apk
       - uses: actions/upload-artifact@v4
         with:
           name: Soccer-Hype-League-Live-APK
-          path: lab/Soccer-Hype-League-Live.apk
+          path: lab/Soccer-Hype-League-Live-Build6.apk
           if-no-files-found: error
           compression-level: 0
       - name: Upload packaging diagnostics
