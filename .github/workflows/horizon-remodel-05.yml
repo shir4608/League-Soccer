@@ -110,11 +110,11 @@ jobs:
               if len(s)==4 and s[0].isdigit(): pos[int(s[0])]+=Vector(map(float,s[1:]))
           assert len(faces)>1000
           used=sorted({i for f in faces for i,t in f})
-          a=Vector(tuple(min(pos[j][i] for j in used) for i in range(3)))
-          b=Vector(tuple(max(pos[j][i] for j in used) for i in range(3)))
+          head_min=Vector(tuple(min(pos[j][i] for j in used) for i in range(3)))
+          head_max=Vector(tuple(max(pos[j][i] for j in used) for i in range(3)))
           def fit(v):
-              q=(v-a)
-              q=Vector(tuple(q[i]/(b[i]-a[i]) for i in range(3)))
+              q=(v-head_min)
+              q=Vector(tuple(q[i]/(head_max[i]-head_min[i]) for i in range(3)))
               # MakeHuman +Z faces forward; imported glTF faces -Y.
               # Extend the existing anatomical neck into the shirt instead of leaving an exposed cut edge.
               v=Vector((lo.x+q.x*(hi.x-lo.x),hi.y-q.z*(hi.y-lo.y),lo.z+q.y*(hi.z-lo.z)))
@@ -231,9 +231,9 @@ jobs:
           for v in body.data.vertices:
               x,y,z=v.co
               if not v_mats[v.index] or not v_mats[v.index].issubset(garment_indices): continue
-              a=abs(x)
-              torso=math.exp(-((z-1.16)/.18)**2)*math.exp(-((a-.15)/.13)**2)
-              shoulder=math.exp(-((z-1.44)/.12)**2)*max(0,min(1,(a-.20)/.13))
+              abs_x=abs(x)
+              torso=math.exp(-((z-1.16)/.18)**2)*math.exp(-((abs_x-.15)/.13)**2)
+              shoulder=math.exp(-((z-1.44)/.12)**2)*max(0,min(1,(abs_x-.20)/.13))
               v.co.x*=1+.075*torso-.075*shoulder
               v.co.y*=1+.035*torso
               v.co.z-=.012*shoulder
@@ -294,7 +294,7 @@ jobs:
               idx=sorted({i for f in fs for i,t in f}); lookup={j:i for i,j in enumerate(idx)}
               vertices=[fit(pos[j]) for j in idx]
               if offset:
-                  center=fit((a+b)*.5)
+                  center=fit((head_min+head_max)*.5)
                   vertices=[v+(v-center).normalized()*offset for v in vertices]
               me=bpy.data.meshes.new(name)
               me.from_pydata(vertices,[],[[lookup[i] for i,t in f] for f in fs]); me.update()
@@ -361,7 +361,7 @@ jobs:
           # Sculpted short textured crop: overlapping low-profile clumps, not a solid cap.
           # The real anatomical scalp determines the placement and outward direction.
           def scalp_q(v):
-              return Vector(tuple((v[i]-a[i])/(b[i]-a[i]) for i in range(3)))
+              return Vector(tuple((v[i]-head_min[i])/(head_max[i]-head_min[i]) for i in range(3)))
           def scalp(v):
               q=scalp_q(v)
               front=max(0,min(1,(q.z-.38)/.52))
@@ -383,7 +383,7 @@ jobs:
           rr=random.Random(721)
           hv=[]; hf=[]; mids=[]
           shades=[hair,mat('Hair warm planes',(.013,.008,.005),.88),mat('Hair shadow',(.004,.0025,.002),.92)]
-          hc0=fit((a+b)*.5)
+          hc0=fit((head_min+head_max)*.5)
           samples=[]
           for va,vb,vc in rr.choices(tris,weights=areas,k=2500):
               u=math.sqrt(rr.random()); v=rr.random()
