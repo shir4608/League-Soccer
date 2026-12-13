@@ -350,8 +350,8 @@ jobs:
           print(json.dumps(report,indent=2))
           # Render on rest pose for anatomy inspection and idle for animation preview.
           scene=bpy.context.scene
-          scene.render.engine='CYCLES'; scene.cycles.device='CPU'; scene.cycles.samples=48
-          scene.cycles.use_denoising=True
+          scene.render.engine='CYCLES'; scene.cycles.device='CPU'; scene.cycles.samples=96
+          scene.cycles.use_denoising=False
           scene.render.resolution_x=900; scene.render.resolution_y=1100
           scene.render.resolution_percentage=100
           scene.world=bpy.data.worlds.new('Studio world'); scene.world.use_nodes=True
