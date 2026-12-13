@@ -1,9 +1,9 @@
 extends RefCounted
-const PROJECT_ID="horizon.character_foundry"
-const BASE="0.5.2"
-const ACTIVE="user://foundry_art_active.json"
-const BACKUP="user://foundry_art_backup.json"
-const DEFAULTS=[{"name":"A / NATURAL","skin":"#fff4e9","hair":"#e5d8cd","eye":"#ffffff","roughness":0.61,"head_width":1,"jaw_width":1,"hair_top":1,"hair_side":1,"kit":"#168451","trim":"#dce9de","pattern":0},{"name":"B / ATHLETIC","skin":"#fce1c6","hair":"#a49b92","eye":"#edf6ff","roughness":0.73,"head_width":0.97,"jaw_width":1.04,"hair_top":1.17,"hair_side":0.88,"kit":"#11764b","trim":"#bde7cd","pattern":1},{"name":"C / SIGNATURE","skin":"#ffe5d8","hair":"#cbb6a3","eye":"#e7f1e2","roughness":0.83,"head_width":1.055,"jaw_width":0.94,"hair_top":1.31,"hair_side":0.84,"kit":"#227856","trim":"#d9ed99","pattern":2}]
+const PROJECT_ID="horizon.original_identity"
+const BASE="0.5.3"
+const ACTIVE="user://original_art_active.json"
+const BACKUP="user://original_art_backup.json"
+const DEFAULTS=[{"name":"01 / CLASSIC GREEN","kit":"#21844d","skin":"#ffffff","hair":"#ffffff","eye":"#ffffff","roughness":0.8,"head_width":1,"jaw_width":1,"hair_top":1,"hair_side":1,"trim":"#dce9de","pattern":0},{"name":"02 / MIDNIGHT","kit":"#315f9a","skin":"#e9c9ab","hair":"#a3a0a0","eye":"#ffffff","roughness":0.83,"head_width":1,"jaw_width":1,"hair_top":1,"hair_side":1,"trim":"#d6e6f6","pattern":0},{"name":"03 / BURGUNDY","kit":"#a23d55","skin":"#b98f70","hair":"#cfb499","eye":"#ffffff","roughness":0.77,"head_width":1,"jaw_width":1,"hair_top":1,"hair_side":1,"trim":"#f4d6aa","pattern":0}]
 const LIMITS={"roughness":Vector2(0.2,1.0),"head_width":Vector2(0.9,1.1),"jaw_width":Vector2(0.9,1.1),"hair_top":Vector2(0.8,1.4),"hair_side":Vector2(0.75,1.15)}
 
 func valid_styles(v: Variant) -> bool:

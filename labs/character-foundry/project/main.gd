@@ -1,307 +1,315 @@
 extends Control
-const MODEL = preload("res://assets/player_normalized.glb")
-const PREVIEW = preload("res://assets/player_preview.glb")
-const CLIPS = preload("res://assets/clips.glb")
 const PatchStore = preload("res://art_patch.gd")
-const KIT_COLORS = [Color("#168451"),Color("#214c8d"),Color("#a92c3d"),Color("#ddd9d1")]
+const ORIGINAL = preload("res://assets/clips.glb")
+const MOTIONS = [
+    ["IDLE","movement/idle/000_idlelevel1"],
+    ["JOG","ballcontrol/walk/000"],
+    ["SPRINT","movement/sprint/000_idlelevel1"],
+    ["PASS","pass/idle/000"],
+    ["SHOT","shot/idle/020"]
+]
 var stage: Node3D
 var actor: Node3D
 var model: Node3D
-var preview: Node3D
-var source: Node3D
-var target_sk: Skeleton3D
-var source_sk: Skeleton3D
-var anim: AnimationPlayer
-var cam: Camera3D
+var skeleton: Skeleton3D
+var player: AnimationPlayer
+var camera: Camera3D
 var info: Label
-var clip_button: Button
-var kit_materials: Array[StandardMaterial3D] = []
-var pairs: Array[Vector2i] = []
-var clips: PackedStringArray = []
-var clip_index: int = -1
-var kit_index: int = 0
-var style_index: int = 0
-var angle: float = 0.0
-var spin: bool = false
+var chooser: OptionButton
+var shader: Shader
+var surface_records: Array[Dictionary]=[]
+var motion_names: PackedStringArray=[]
+var motion_index: int=0
+var style_index: int=0
+var original_look: bool=false
 var patch_store=PatchStore.new()
-var art: Array = []
+var art: Array=[]
 var revision: int=0
-var art_meshes: Array[Dictionary]=[]
-var hair_materials: Array[StandardMaterial3D]=[]
-var hair_original: Array[Color]=[]
-var eye_materials: Array[StandardMaterial3D]=[]
-var eye_original: Array[Color]=[]
 var patch_panel: AcceptDialog
 var patch_path: LineEdit
 var patch_status: Label
 var file_picker: FileDialog
-var custom_kit: bool=false
-var close_up: bool = false
-var bounds: AABB
-var loaded_ok: bool = false
-var skin_materials: Array[StandardMaterial3D] = []
-var skin_original: Array[Color] = []
+var close_up: bool=false
+var spin: bool=false
+var yaw: float=0.48
+var height: float=1.75
+var ground_y: float=0.0
+var center: Vector3=Vector3.ZERO
+var shadow: MeshInstance3D
+var ankle_l: int=-1
+var ankle_r: int=-1
+var neck: int=-1
+var root_id: int=-1
+var ready_ok: bool=false
+var paused: bool=false
+var speed: float=1.0
 
 func _ready() -> void:
     layout_direction=Control.LAYOUT_DIRECTION_LTR
     reload_art()
-    var margin := MarginContainer.new()
+    var margin:=MarginContainer.new()
     margin.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
     for side in ["left","right","top","bottom"]:
         margin.add_theme_constant_override("margin_"+side,12)
     add_child(margin)
-    var col := VBoxContainer.new()
+    var col:=VBoxContainer.new()
     margin.add_child(col)
-    var title := Label.new()
-    title.text="HORIZON / ARTISTIC IDENTITY 0.5.2"
+    var title:=Label.new()
+    title.text="HORIZON / ORIGINAL IDENTITY 0.5.3"
     title.add_theme_font_size_override("font_size",22)
     col.add_child(title)
-    var viewport_box := SubViewportContainer.new()
-    viewport_box.stretch=true
-    viewport_box.size_flags_vertical=Control.SIZE_EXPAND_FILL
-    col.add_child(viewport_box)
-    var viewport := SubViewport.new()
-    viewport.own_world_3d=true
-    viewport.render_target_update_mode=SubViewport.UPDATE_ALWAYS
-    viewport_box.add_child(viewport)
+    var vb:=SubViewportContainer.new()
+    vb.stretch=true
+    vb.size_flags_vertical=Control.SIZE_EXPAND_FILL
+    col.add_child(vb)
+    var vp:=SubViewport.new()
+    vp.own_world_3d=true
+    vp.render_target_update_mode=SubViewport.UPDATE_ALWAYS
+    vb.add_child(vp)
     stage=Node3D.new()
-    viewport.add_child(stage)
-    var env := WorldEnvironment.new()
-    env.environment=Environment.new()
-    env.environment.background_mode=Environment.BG_COLOR
-    env.environment.background_color=Color("#17242c")
-    env.environment.ambient_light_source=Environment.AMBIENT_SOURCE_COLOR
-    env.environment.ambient_light_color=Color("#d8e7ff")
-    env.environment.ambient_light_energy=0.65
-    stage.add_child(env)
-    add_light(Vector3(-3,4,4),Color("#fff0db"),2.1)
-    add_light(Vector3(3,2,2),Color("#c6deff"),0.85)
-    add_light(Vector3(0,3,-4),Color("#fff3df"),1.45)
-    var floor_mesh := MeshInstance3D.new()
-    var disk := CylinderMesh.new()
-    disk.top_radius=1.2
-    disk.bottom_radius=1.2
-    disk.height=0.07
-    floor_mesh.mesh=disk
-    var floor_mat := StandardMaterial3D.new()
-    floor_mat.albedo_color=Color("#293b42")
-    floor_mat.roughness=0.9
-    floor_mesh.material_override=floor_mat
-    floor_mesh.position.y=-0.036
-    stage.add_child(floor_mesh)
+    vp.add_child(stage)
+    var we:=WorldEnvironment.new()
+    var env:=Environment.new()
+    env.background_mode=Environment.BG_COLOR
+    env.background_color=Color("#1a2931")
+    env.ambient_light_source=Environment.AMBIENT_SOURCE_COLOR
+    env.ambient_light_color=Color("#c6d4df")
+    env.ambient_light_energy=0.9
+    we.environment=env
+    stage.add_child(we)
+    add_light(Vector3(-45,-35,0),Color("#fff1dc"),1.5)
+    add_light(Vector3(-20,145,0),Color("#d6e7ff"),0.55)
     actor=Node3D.new()
     stage.add_child(actor)
-    model=MODEL.instantiate() as Node3D
+    model=ORIGINAL.instantiate() as Node3D
     actor.add_child(model)
-    model.visible=false
-    preview=PREVIEW.instantiate() as Node3D
-    actor.add_child(preview)
-    source=CLIPS.instantiate() as Node3D
-    source.visible=false
-    stage.add_child(source)
-    target_sk=find_skeleton(model)
-    source_sk=find_skeleton(source)
-    anim=find_anim(source)
-    # The baked preview is already upright and centered in scene coordinates.
-    # Never recenter the animated rig with raw bind-space mesh AABBs.
-    bounds=measure(preview)
-    if bounds.size.y>0.01:
-        preview.position-=Vector3(bounds.get_center().x,bounds.position.y,bounds.get_center().z)
-    print("RIG RAW BOUNDS (diagnostic only) ",measure(model))
-    prepare_materials(model)
-    prepare_materials(preview)
-    collect_art_meshes(preview)
-    apply_style(0)
-    if source_sk!=null and target_sk!=null:
-        for i in range(target_sk.get_bone_count()):
-            var j: int=source_sk.find_bone(target_sk.get_bone_name(i))
-            if j>=0:
-                pairs.append(Vector2i(i,j))
-    if anim!=null:
-        clips=anim.get_animation_list()
-        anim.stop()
-    cam=Camera3D.new()
-    cam.fov=35.0
-    stage.add_child(cam)
-    cam.current=true
+    scan(model)
+    camera=Camera3D.new()
+    camera.fov=36.0
+    camera.near=0.015
+    camera.far=300.0
+    stage.add_child(camera)
+    camera.current=true
     info=Label.new()
     info.add_theme_font_size_override("font_size",14)
     col.add_child(info)
-    var controls := HBoxContainer.new()
-    col.add_child(controls)
-    add_button(controls,"A / NATURAL",func(): compare_style(0))
-    add_button(controls,"B / ATHLETIC",func(): compare_style(1))
-    add_button(controls,"C / SIGNATURE",func(): compare_style(2))
-    add_button(controls,"FACE / FULL",func(): close_up=not close_up)
-    var tools := HBoxContainer.new()
-    col.add_child(tools)
-    add_button(tools,"ROTATE / HOLD",func(): spin=not spin)
-    add_button(tools,"FRONT",func(): spin=false; angle=0.0; actor.rotation.y=0.0)
-    add_button(tools,"KIT COLOR",func(): custom_kit=true; set_kit((kit_index+1)%KIT_COLORS.size()))
-    clip_button=add_button(tools,"RIG TEST",next_motion)
-    add_button(tools,"REST",rest_pose)
-    add_button(tools,"PATCH MANAGER",show_patch)
+    var row:=HBoxContainer.new()
+    col.add_child(row)
+    add_button(row,"ORIGINAL",func(): original_look=true; apply_look())
+    add_button(row,"GREEN",func(): compare_style(0))
+    add_button(row,"BLUE",func(): compare_style(1))
+    add_button(row,"BURGUNDY",func(): compare_style(2))
+    add_button(row,"FACE / FULL",func(): close_up=not close_up; update_camera(1.0))
+    var row2:=HBoxContainer.new()
+    col.add_child(row2)
+    chooser=OptionButton.new()
+    chooser.size_flags_horizontal=Control.SIZE_EXPAND_FILL
+    chooser.fit_to_longest_item=false
+    for entry in MOTIONS:
+        chooser.add_item(entry[0])
+    row2.add_child(chooser)
+    chooser.item_selected.connect(play_motion)
+    add_button(row2,"PAUSE / PLAY",toggle_pause)
+    add_button(row2,"SPEED",cycle_speed)
+    add_button(row2,"ORBIT",func(): spin=not spin)
+    add_button(row2,"ROTATE",func(): yaw+=PI/4.0; update_camera(1.0))
+    add_button(row2,"PATCH",show_patch)
     setup_patch_dialog()
-    loaded_ok=target_sk!=null and source_sk!=null and pairs.size()>=13 and not kit_materials.is_empty() and not clips.is_empty() and bounds.size.y>1.2 and bounds.size.y<2.5 and bounds.size.y>bounds.size.z
-    if not loaded_ok:
-        push_error("FOUNDRY VALIDATION FAILED: rig / kit / animations")
-    print("FOUNDRY_VALIDATION ",loaded_ok," pairs=",pairs.size()," clips=",clips.size()," kit=",kit_materials.size()," bounds=",bounds)
-    refresh()
-    update_camera()
+    if skeleton==null or player==null:
+        push_error("ORIGINAL_VALIDATION FAILED: missing embedded rig or animations")
+        return
+    for entry in MOTIONS:
+        motion_names.append(resolve_clip(entry[1]))
+    for name in motion_names:
+        if name.is_empty():
+            push_error("ORIGINAL_VALIDATION FAILED: missing original motion")
+            return
+    ankle_l=skeleton.find_bone("left_ankle")
+    ankle_r=skeleton.find_bone("right_ankle")
+    neck=skeleton.find_bone("neck")
+    root_id=skeleton.find_bone("body")
+    if mini(mini(ankle_l,ankle_r),mini(neck,root_id))<0:
+        push_error("ORIGINAL_VALIDATION FAILED: missing pose anchors")
+        return
+    build_shader()
+    prepare_surfaces(model)
+    ready_ok=not surface_records.is_empty() and skeleton.get_bone_count()>=13
+    if not ready_ok:
+        push_error("ORIGINAL_VALIDATION FAILED: surfaces")
+        return
+    play_motion(0)
+    player.advance(0.0)
+    skeleton.force_update_all_bone_transforms()
+    frame_idle()
+    make_shadow()
+    apply_look()
+    update_camera(1.0)
+    print("ORIGINAL_VALIDATION true bones=",skeleton.get_bone_count()," clips=",player.get_animation_list().size()," selected=",motion_names," surfaces=",surface_records.size()," height=",height," ground=",ground_y)
     if "--smoke" in OS.get_cmdline_user_args():
         for i in range(3):
             compare_style(i)
-        compare_style(0)
-        print("ART_PRESETS_OK meshes=",art_meshes.size())
-        next_motion()
+        for i in range(motion_names.size()):
+            play_motion(i)
+            player.advance(0.1)
+            if player.assigned_animation!=motion_names[i]:
+                push_error("MOTION_VALIDATION FAILED")
+        play_motion(0)
+        print("MOTION_VALIDATION true")
     if "--capture" in OS.get_cmdline_user_args():
-        spin=false
-        actor.rotation.y=0.0
-        await get_tree().create_timer(0.8).timeout
-        await RenderingServer.frame_post_draw
-        var out_dir: String=ProjectSettings.globalize_path("res://").path_join("..")
-        get_viewport().get_texture().get_image().save_png(out_dir.path_join("foundry-rest.png"))
-        for i in range(3):
-            compare_style(i)
-            close_up=false
-            update_camera()
-            await get_tree().create_timer(0.35).timeout
-            await RenderingServer.frame_post_draw
-            get_viewport().get_texture().get_image().save_png(out_dir.path_join("foundry-style-"+str(i+1)+"-body.png"))
-            close_up=true
-            update_camera()
-            await get_tree().create_timer(0.35).timeout
-            await RenderingServer.frame_post_draw
-            get_viewport().get_texture().get_image().save_png(out_dir.path_join("foundry-style-"+str(i+1)+"-face.png"))
-        close_up=false
-        compare_style(0)
-        next_motion()
-        await get_tree().create_timer(0.5).timeout
-        await RenderingServer.frame_post_draw
-        get_viewport().get_texture().get_image().save_png(out_dir.path_join("foundry-motion.png"))
-        get_tree().quit()
+        await capture()
 
-func add_light(at: Vector3,tint: Color,power: float) -> void:
-    var light := OmniLight3D.new()
+func add_light(rot: Vector3,tint: Color,power: float) -> void:
+    var light:=DirectionalLight3D.new()
+    light.rotation_degrees=rot
     light.light_color=tint
     light.light_energy=power
-    light.omni_range=10.0
-    light.position=at
     stage.add_child(light)
 
 func add_button(row: HBoxContainer,label: String,callback: Callable) -> Button:
-    var b := Button.new()
+    var b:=Button.new()
     b.text=label
-    b.custom_minimum_size.y=46
+    b.custom_minimum_size.y=44
     b.size_flags_horizontal=Control.SIZE_EXPAND_FILL
     row.add_child(b)
     b.pressed.connect(callback)
     return b
 
-func find_skeleton(n: Node) -> Skeleton3D:
-    if n is Skeleton3D:
-        return n as Skeleton3D
-    for c in n.get_children():
-        var result := find_skeleton(c)
-        if result!=null:
-            return result
-    return null
+func scan(n: Node) -> void:
+    if n is Skeleton3D and skeleton==null:
+        skeleton=n as Skeleton3D
+    if n is AnimationPlayer and player==null:
+        player=n as AnimationPlayer
+    for child in n.get_children():
+        scan(child)
 
-func find_anim(n: Node) -> AnimationPlayer:
-    if n is AnimationPlayer:
-        return n as AnimationPlayer
-    for c in n.get_children():
-        var result := find_anim(c)
-        if result!=null:
-            return result
-    return null
+func normalized_name(value: String) -> String:
+    var regex:=RegEx.new()
+    regex.compile("[^a-z0-9]")
+    return regex.sub(value.to_lower(),"",true)
 
-func measure(n: Node) -> AABB:
-    var result := AABB()
-    var found: bool=false
+func resolve_clip(wanted: String) -> String:
+    if player.has_animation(wanted):
+        return wanted
+    var key:=normalized_name(wanted)
+    for name in player.get_animation_list():
+        if normalized_name(name)==key:
+            return name
+    for name in player.get_animation_list():
+        if normalized_name(name).ends_with(key):
+            return name
+    print("Missing clip ",wanted," available=",player.get_animation_list())
+    return ""
+
+func anchor(id: int) -> Vector3:
+    return skeleton.global_transform*skeleton.get_bone_global_pose(id).origin
+
+func frame_idle() -> void:
+    var feet: Vector3=(anchor(ankle_l)+anchor(ankle_r))*0.5
+    var top: Vector3=anchor(neck)
+    # Use the actual original animated rig, not a raw bind-space AABB.
+    height=clampf((top.y-feet.y)*1.31,1.3,2.3)
+    ground_y=minf(anchor(ankle_l).y,anchor(ankle_r).y)-0.085
+    center=Vector3(feet.x,ground_y+height*0.51,feet.z)
+    print("IDLE_ANCHORS feet=",feet," neck=",top," height=",height)
+
+func make_shadow() -> void:
+    shadow=MeshInstance3D.new()
+    var disk:=CylinderMesh.new()
+    disk.top_radius=0.38
+    disk.bottom_radius=0.38
+    disk.height=0.008
+    disk.radial_segments=32
+    shadow.mesh=disk
+    var mat:=StandardMaterial3D.new()
+    mat.shading_mode=BaseMaterial3D.SHADING_MODE_UNSHADED
+    mat.transparency=BaseMaterial3D.TRANSPARENCY_ALPHA
+    mat.albedo_color=Color(0.015,0.025,0.03,0.36)
+    shadow.material_override=mat
+    shadow.scale=Vector3(1.1,1.0,0.72)
+    stage.add_child(shadow)
+    shadow.position=Vector3(center.x,ground_y,center.z)
+
+func play_motion(index: int) -> void:
+    if not ready_ok or index<0 or index>=motion_names.size():
+        return
+    motion_index=index
+    chooser.select(index)
+    var name: String=motion_names[index]
+    var clip: Animation=player.get_animation(name)
+    clip.loop_mode=Animation.LOOP_LINEAR
+    player.speed_scale=speed
+    player.play(name,0.15)
+    paused=false
+    refresh()
+
+func toggle_pause() -> void:
+    if not ready_ok:
+        return
+    if player.is_playing():
+        player.pause()
+        paused=true
+    else:
+        player.play()
+        paused=false
+    refresh()
+
+func cycle_speed() -> void:
+    if not ready_ok:
+        return
+    speed=0.5 if speed==1.0 else (0.25 if speed==0.5 else 1.0)
+    player.speed_scale=speed
+    refresh()
+
+func build_shader() -> void:
+    shader=Shader.new()
+    shader.code="""shader_type spatial;
+render_mode cull_disabled;
+uniform sampler2D base_tex : source_color, filter_linear_mipmap, hint_default_white;
+uniform vec4 base_color : source_color=vec4(1.0);
+uniform vec4 kit_color : source_color=vec4(1.0);
+uniform vec4 skin_tint : source_color=vec4(1.0);
+uniform vec4 hair_tint : source_color=vec4(1.0);
+uniform bool use_vertex=false;
+uniform bool hair_surface=false;
+uniform float cloth_roughness=0.8;
+void fragment(){
+    vec4 base=texture(base_tex,UV)*base_color;
+    if(use_vertex){base*=COLOR;}
+    float hi=max(max(base.r,base.g),base.b);
+    float lo=min(min(base.r,base.g),base.b);
+    float kit=smoothstep(0.50,0.80,lo)*(1.0-smoothstep(0.06,0.19,hi-lo));
+    float skin=smoothstep(0.03,0.13,base.r-base.b)*smoothstep(0.0,0.05,base.r-base.g)*(1.0-smoothstep(0.28,0.45,base.r-base.b));
+    vec3 c=mix(base.rgb,base.rgb*skin_tint.rgb,skin*0.65);
+    c=mix(c,kit_color.rgb*hi,kit);
+    if(hair_surface){c=base.rgb*hair_tint.rgb;}
+    ALBEDO=c;
+    ROUGHNESS=mix(0.75,cloth_roughness,kit);
+}
+"""
+func prepare_surfaces(n: Node) -> void:
     if n is MeshInstance3D:
-        var mesh_node := n as MeshInstance3D
-        result=mesh_node.global_transform*mesh_node.get_aabb()
-        found=true
-    for c in n.get_children():
-        var child_box := measure(c)
-        if child_box.size.length_squared()>0.0:
-            result=result.merge(child_box) if found else child_box
-            found=true
-    return result
-
-func prepare_materials(n: Node) -> void:
-    if n is MeshInstance3D:
-        var m := n as MeshInstance3D
-        m.extra_cull_margin=3.0
-        for i in range(m.mesh.get_surface_count()):
-            var old: Material=m.get_active_material(i)
-            if not old is StandardMaterial3D:
-                continue
-            var mat := old.duplicate() as StandardMaterial3D
-            var key: String=old.resource_name.to_lower()
-            if key=="glove":
-                mat.transparency=BaseMaterial3D.TRANSPARENCY_ALPHA
-                mat.albedo_color=Color(1,1,1,0)
-                mat.shading_mode=BaseMaterial3D.SHADING_MODE_UNSHADED
-            elif key=="kit":
-                kit_materials.append(mat)
-                mat.vertex_color_use_as_albedo=true
-                mat.albedo_color=Color.WHITE
-                mat.roughness=0.8
-            elif key=="skin":
-                skin_materials.append(mat)
-                skin_original.append(mat.albedo_color)
-            elif key=="eye":
-                eye_materials.append(mat)
-                eye_original.append(mat.albedo_color)
-            elif key in ["hair","brows","lashes"]:
-                if key=="hair":
-                    hair_materials.append(mat)
-                    hair_original.append(mat.albedo_color)
-                mat.transparency=BaseMaterial3D.TRANSPARENCY_ALPHA_SCISSOR
-                mat.alpha_scissor_threshold=0.25 if key=="hair" else 0.45
-                mat.cull_mode=BaseMaterial3D.CULL_DISABLED
-            m.set_surface_override_material(i,mat)
-    for c in n.get_children():
-        prepare_materials(c)
-
-func set_kit(index: int) -> void:
-    kit_index=index
-    var settings: Dictionary=art[style_index]
-    var color: Color=KIT_COLORS[index] if custom_kit else Color(settings.kit)
-    var trim:=Color(settings.trim)
-    var pattern: int=int(settings.pattern)
-    var img := Image.create(256,256,false,Image.FORMAT_RGBA8)
-    img.fill(Color("#927265"))
-    for y in range(256):
-        var v: float=float(y)/256.0
-        var base: Color=color
-        if v>=0.397 and v<0.567:
-            base=Color("#202a30")
-        elif v>=0.567 and v<0.760:
-            base=color.darkened(0.15)
-        elif v>=0.760:
-            base=Color("#927265")
-        for x in range(256):
-            var shade: float=0.97+0.03*cos(float(x)*PI/32.0) if v<0.397 else 1.0
-            var c: Color=base*Color(shade,shade,shade,1)
-            if v<0.397:
-                if pattern==1 and (x<9 or x>246):
-                    c=trim
-                elif pattern==2:
-                    var diagonal: int=posmod(x+y*2,64)
-                    if diagonal<5:
-                        c=base.lerp(trim,0.22)
-                    if x<5 or x>250:
-                        c=trim
-            elif v>=0.397 and v<0.567 and pattern>0 and (x<5 or x>250):
-                c=trim
-            img.set_pixel(x,y,c)
-    var tex := ImageTexture.create_from_image(img)
-    for mat in kit_materials:
-        mat.albedo_texture=tex
-        mat.albedo_color=Color.WHITE
+        var mesh_node:=n as MeshInstance3D
+        if mesh_node.mesh!=null:
+            mesh_node.extra_cull_margin=3.0
+            for i in range(mesh_node.mesh.get_surface_count()):
+                var original: Material=mesh_node.get_active_material(i)
+                if not original is StandardMaterial3D:
+                    continue
+                var std:=original as StandardMaterial3D
+                # Preserve alpha-cut or transparent original surfaces.
+                if std.transparency!=BaseMaterial3D.TRANSPARENCY_DISABLED:
+                    continue
+                var sm:=ShaderMaterial.new()
+                sm.shader=shader
+                sm.set_shader_parameter("base_color",std.albedo_color)
+                sm.set_shader_parameter("use_vertex",std.vertex_color_use_as_albedo)
+                if std.albedo_texture!=null:
+                    sm.set_shader_parameter("base_tex",std.albedo_texture)
+                var key: String=(str(mesh_node.name)+" "+std.resource_name).to_lower()
+                sm.set_shader_parameter("hair_surface","hair" in key)
+                surface_records.append({"node":mesh_node,"surface":i,"original":original,"style":sm})
+    for child in n.get_children():
+        prepare_surfaces(child)
 
 func reload_art() -> void:
     var record: Dictionary=patch_store.current()
@@ -309,74 +317,75 @@ func reload_art() -> void:
     revision=int(record.revision)
 
 func compare_style(index: int) -> void:
-    rest_pose()
-    spin=false
-    angle=0.0
-    actor.rotation.y=0.0
-    custom_kit=false
-    apply_style(index)
-    refresh()
-
-func collect_art_meshes(n: Node) -> void:
-    if n is MeshInstance3D:
-        var m:=n as MeshInstance3D
-        if m.mesh is ArrayMesh:
-            var key: String=m.name.to_lower()
-            if "body" in key or "hair" in key or "eye" in key or "brow" in key or "lash" in key:
-                var materials: Array[Material]=[]
-                for i in range(m.mesh.get_surface_count()):
-                    materials.append(m.get_active_material(i))
-                art_meshes.append({"node":m,"mesh":m.mesh,"transform":actor.global_transform.affine_inverse()*m.global_transform,"materials":materials,"hair":"hair" in key})
-    for child in n.get_children():
-        collect_art_meshes(child)
-
-func apply_style(index: int) -> void:
     style_index=index
-    var settings: Dictionary=art[index]
-    for i in range(skin_materials.size()):
-        skin_materials[i].roughness=float(settings.roughness)
-        skin_materials[i].albedo_color=skin_original[i]*Color(settings.skin)
-        skin_materials[i].normal_enabled=index!=2 and skin_materials[i].normal_texture!=null
-    for i in range(hair_materials.size()):
-        hair_materials[i].albedo_color=hair_original[i]*Color(settings.hair)
-        hair_materials[i].roughness=0.69+0.08*index
-    for i in range(eye_materials.size()):
-        eye_materials[i].albedo_color=eye_original[i]*Color(settings.eye)
-        eye_materials[i].roughness=0.15
-    # Subtle geometry studies on the baked rest mesh only.
-    # Never modify the animation skeleton or skin weights in this experiment.
-    for item in art_meshes:
-        var node: MeshInstance3D=item.node
-        var original: ArrayMesh=item.mesh
-        var basis_transform: Transform3D=item.transform
-        var inverse: Transform3D=basis_transform.affine_inverse()
-        if index==0 and float(settings.head_width)==1.0 and float(settings.jaw_width)==1.0 and float(settings.hair_top)==1.0 and float(settings.hair_side)==1.0:
-            node.mesh=original
-        else:
-            var mesh:=ArrayMesh.new()
-            for s in range(original.get_surface_count()):
-                var arrays: Array=original.surface_get_arrays(s)
-                var vertices: PackedVector3Array=arrays[Mesh.ARRAY_VERTEX]
-                var h: float=maxf(0.5,bounds.size.y)
-                for v in range(vertices.size()):
-                    var q: Vector3=basis_transform*vertices[v]
-                    var y: float=q.y/h
-                    var head: float=smoothstep(0.79,0.87,y)
-                    var jaw: float=smoothstep(0.81,0.87,y)*(1.0-smoothstep(0.89,0.94,y))
-                    q.x*=lerpf(1.0,float(settings.head_width),head)*lerpf(1.0,float(settings.jaw_width),jaw)
-                    if item.hair:
-                        var crown: float=smoothstep(0.91,1.0,y)
-                        q.y+=maxf(0.0,q.y-h*0.90)*(float(settings.hair_top)-1.0)
-                        q.x*=lerpf(float(settings.hair_side),1.0,crown)
-                    vertices[v]=inverse*q
-                arrays[Mesh.ARRAY_VERTEX]=vertices
-                mesh.add_surface_from_arrays(original.surface_get_primitive_type(s),arrays)
-                mesh.surface_set_material(s,original.surface_get_material(s))
-            node.mesh=mesh
-        for s in range(item.materials.size()):
-            node.set_surface_override_material(s,item.materials[s])
-    set_kit(kit_index)
+    original_look=false
+    apply_look()
+
+func apply_look() -> void:
+    var settings: Dictionary=art[style_index]
+    for record in surface_records:
+        var sm: ShaderMaterial=record.style
+        sm.set_shader_parameter("kit_color",Color(settings.kit))
+        sm.set_shader_parameter("skin_tint",Color(settings.skin))
+        sm.set_shader_parameter("hair_tint",Color(settings.hair))
+        sm.set_shader_parameter("cloth_roughness",float(settings.roughness))
+        var mesh_node: MeshInstance3D=record.node
+        mesh_node.set_surface_override_material(int(record.surface),record.original if original_look else sm)
     refresh()
+
+func refresh() -> void:
+    if info==null:
+        return
+    var label: String="UNMODIFIED ORIGINAL" if original_look else str(art[style_index].name)
+    var motion: String=MOTIONS[motion_index][0]
+    info.text="%s | %s | %.2fx%s | Original skeleton / Art r%d" % [label,motion,speed," PAUSED" if paused else "",revision]
+
+func update_camera(weight: float) -> void:
+    if not ready_ok:
+        return
+    var root: Vector3=anchor(root_id)
+    var target:=Vector3(root.x,ground_y+height*0.51,root.z)
+    if close_up:
+        var head: Vector3=anchor(neck)
+        target=head+Vector3(0,height*0.085,0)
+    center=center.lerp(target,weight)
+    var radius: float=height*0.62 if close_up else height*2.0
+    var direction:=Vector3(sin(yaw)*cos(0.12),sin(0.12),cos(yaw)*cos(0.12))
+    camera.position=center+direction*radius
+    camera.look_at(center,Vector3.UP)
+    if shadow!=null:
+        shadow.position=Vector3(root.x,ground_y,root.z)
+
+func _process(delta: float) -> void:
+    if not ready_ok:
+        return
+    if spin:
+        yaw+=delta*0.50
+    update_camera(1.0-exp(-delta*12.0))
+
+func capture() -> void:
+    var out_dir: String=ProjectSettings.globalize_path("res://").path_join("..")
+    for i in range(3):
+        compare_style(i)
+        play_motion(0)
+        close_up=false
+        await get_tree().create_timer(0.6).timeout
+        await RenderingServer.frame_post_draw
+        get_viewport().get_texture().get_image().save_png(out_dir.path_join("foundry-style-"+str(i+1)+"-body.png"))
+        if i==0:
+            get_viewport().get_texture().get_image().save_png(out_dir.path_join("foundry-rest.png"))
+        close_up=true
+        update_camera(1.0)
+        await get_tree().create_timer(0.5).timeout
+        await RenderingServer.frame_post_draw
+        get_viewport().get_texture().get_image().save_png(out_dir.path_join("foundry-style-"+str(i+1)+"-face.png"))
+    compare_style(0)
+    close_up=false
+    play_motion(2)
+    await get_tree().create_timer(0.6).timeout
+    await RenderingServer.frame_post_draw
+    get_viewport().get_texture().get_image().save_png(out_dir.path_join("foundry-motion.png"))
+    get_tree().quit()
 
 func setup_patch_dialog() -> void:
     patch_panel=AcceptDialog.new()
@@ -405,7 +414,7 @@ func setup_patch_dialog() -> void:
     file_picker.file_selected.connect(func(path: String): patch_path.text=path)
 
 func show_patch() -> void:
-    patch_status.text="Running 0.5.2 / Art revision "+str(revision)+"\nArt-data ZIP only. Backup before install. No executable scripts."
+    patch_status.text="Running 0.5.3 / Art revision "+str(revision)+"\nAppearance ZIP only. Backup before install. No executable scripts."
     patch_panel.popup_centered(Vector2i(650,220))
 
 func install_art_patch() -> void:
@@ -420,53 +429,3 @@ func rollback_art_patch() -> void:
     compare_style(style_index)
     patch_status.text=result+" / Active revision "+str(revision)
 
-func next_motion() -> void:
-    if clips.is_empty() or anim==null:
-        return
-    clip_index=(clip_index+1)%clips.size()
-    if clips[clip_index]=="RESET" and clips.size()>1:
-        clip_index=(clip_index+1)%clips.size()
-    model.visible=true
-    preview.visible=false
-    anim.play(clips[clip_index])
-    refresh()
-
-func rest_pose() -> void:
-    clip_index=-1
-    model.visible=false
-    preview.visible=true
-    if anim!=null:
-        anim.stop()
-    if target_sk!=null:
-        target_sk.reset_bone_poses()
-    refresh()
-
-func refresh() -> void:
-    if info!=null:
-        var motion: String="BAKED REST" if clip_index<0 else "EXPERIMENTAL RIG: "+clips[clip_index]
-        info.text="MAKEHUMAN BASE / %d mapped bones / %d clips / %s / %s" % [pairs.size(),clips.size(),motion,str(art[style_index].name)+" / Art r"+str(revision)]
-        if not loaded_ok:
-            info.text+=" / CHECK IMPORT"
-
-func update_camera() -> void:
-    var height: float=maxf(0.5,bounds.size.y)
-    var aim: float=height*0.88 if close_up else height*0.51
-    var radius: float=height*0.58 if close_up else height*2.05
-    cam.position=Vector3(0,aim+height*0.04,radius)
-    cam.look_at(Vector3(0,aim,0),Vector3.UP)
-
-func _process(delta: float) -> void:
-    if not loaded_ok:
-        return
-    if spin:
-        angle+=delta*0.48
-        actor.rotation.y=angle
-    if clip_index>=0 and anim!=null:
-        if not anim.is_playing():
-            anim.play(clips[clip_index])
-        for pair in pairs:
-            var source_rest: Quaternion=source_sk.get_bone_rest(pair.y).basis.orthonormalized().get_rotation_quaternion()
-            var target_rest: Quaternion=target_sk.get_bone_rest(pair.x).basis.orthonormalized().get_rotation_quaternion()
-            var motion: Quaternion=source_rest.inverse()*source_sk.get_bone_pose_rotation(pair.y)
-            target_sk.set_bone_pose_rotation(pair.x,(target_rest*motion).normalized())
-    update_camera()
