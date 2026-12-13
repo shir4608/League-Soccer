@@ -1,0 +1,174 @@
+name: Horizon Native Geometry Capture
+on:
+  push:
+    branches: [horizon-blender-lab]
+    paths: ['.github/workflows/horizon-native-capture.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  capture:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install engine dependencies
+        run: bash scripts/setup_linux_deps.sh
+      - name: Instrument actual engine skinning in temporary checkout
+        run: |
+          mkdir -p native-capture
+          python3 - <<'PY'
+          from pathlib import Path
+          p=Path('src/onthepitch/player/humanoid/humanoidbase.cpp')
+          s=p.read_text()
+          s='#include <fstream>\n#include <iomanip>\n#include <cstdlib>\n#include <atomic>\n'+s
+          anchor='  delete straightAnim;\n  delete baseAnim;'
+          assert s.count(anchor)==1
+          insertion=r'''
+            // HORIZON capture: deterministic source clips evaluated by original engine.
+            // Only runs when explicitly enabled in the disposable CI checkout.
+            static std::atomic<bool> horizonCaptured{false};
+            const char* capturePath = std::getenv("HORIZON_CAPTURE_PATH");
+            if (capturePath && !horizonCaptured.exchange(true)) {
+              std::ofstream f(capturePath);
+              if (!f) std::abort();
+              f << std::setprecision(9);
+              f << "META," << zMultiplier << "," << joints.size() << "\n";
+              auto xyz = [&](const Vector3& v) {
+                f << "," << v.coords[0] << "," << v.coords[1] << "," << v.coords[2];
+              };
+              auto quat = [&](const Quaternion& q) {
+                for (int k=0;k<4;++k) f << "," << q.elements[k];
+              };
+              auto geom = boost::static_pointer_cast<Geometry>(fullbodyNode->GetObject("fullbody"))->GetGeometryData();
+              auto dump = [&](const std::string& clip, int frame) {
+                f << "FRAME," << clip << "," << frame << "\n";
+                for (unsigned int j=0;j<joints.size();++j) {
+                  f << "JOINT," << j << "," << joints[j].node->GetName();
+                  xyz(joints[j].origPos); xyz(joints[j].position); quat(joints[j].orientation);
+                  xyz(joints[j].node->GetPosition()); quat(joints[j].node->GetRotation());
+                  f << "\n";
+                }
+                geom->resourceMutex.lock();
+                const auto& parts=geom->GetResource()->GetTriangleMeshesRef();
+                for (unsigned int k=0;k<fullbodySubgeomCount;++k) {
+                  auto& rest=uniqueFullbodyMesh.at(k);
+                  const auto& ws=weightedVerticesVec.at(k);
+                  const auto& part=parts.at(k);
+                  f << "PART," << k << "," << ws.size() << "," << part.indices.size() << "\n";
+                  for (const auto& w:ws) {
+                    int i=w.vertexID;
+                    f << "VERT," << k << "," << i;
+                    for(int c=0;c<3;++c) f << "," << rest.data[i*3+c];
+                    for(int c=0;c<3;++c) f << "," << part.vertices[i*3+c];
+                    for(const auto& b:w.bones) f << "," << b.jointID << "," << b.weight;
+                    f << "\n";
+                  }
+                  f << "INDEX," << k;
+                  for(auto i:part.indices) f << "," << i;
+                  f << "\n";
+                }
+                geom->resourceMutex.unlock();
+                f << "END_FRAME\n";
+              };
+              // At this point native PrepareFullbodyModel has finished its own bind conversion.
+              for (auto& j:joints) {
+                j.position=j.node->GetDerivedPosition();
+                j.orientation=j.node->GetDerivedRotation();
+              }
+              UpdateFullbodyModel(false);
+              dump("straight",0);
+              const char* clips[]={"movement/idle/000_idlelevel1","ballcontrol/walk/000","movement/sprint/000_idlelevel1","pass/idle/000","shot/idle/020"};
+              for(const char* clip:clips) {
+                Animation sample;
+                sample.Load(std::string("media/animations/")+clip+".anim");
+                int count=sample.GetFrameCount();
+                for(int frame=0;frame<count;frame+=5) {
+                  sample.Apply(nodeMap,frame,0,false,0.0f,Vector3(0),0,animApplyBuffer.offsets,0,false,true);
+                  for(auto& j:joints) {
+                    j.position=j.node->GetDerivedPosition();
+                    j.orientation=j.node->GetDerivedRotation();
+                  }
+                  UpdateFullbodyModel(false);
+                  dump(clip,frame);
+                }
+              }
+              straightAnim->Apply(nodeMap,0,0,false,0.0f,Vector3(0),0,animApplyBuffer.offsets,0,false,true);
+              for(auto& j:joints) {
+                j.position=j.node->GetDerivedPosition();
+                j.orientation=j.node->GetDerivedRotation();
+              }
+              UpdateFullbodyModel(false);
+              f << "CAPTURE_COMPLETE\n";
+              f.close();
+              std::exit(0);
+            }
+          '''
+          s=s.replace(anchor,insertion+'\n'+anchor)
+          p.write_text(s)
+          PY
+          git diff -- src/onthepitch/player/humanoid/humanoidbase.cpp > native-capture/instrumentation.diff
+      - name: Build native engine
+        run: |
+          set -o pipefail
+          cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=OFF 2>&1 | tee native-capture/configure.log
+          cmake --build build --target gameplayfootball --parallel 3 2>&1 | tee native-capture/build.log
+      - name: Capture engine-computed geometry
+        run: |
+          export HORIZON_CAPTURE_PATH="$GITHUB_WORKSPACE/native-capture/geometry.csv"
+          export LIBGL_ALWAYS_SOFTWARE=1
+          export SDL_AUDIODRIVER=dummy
+          export ALSOFT_DRIVERS=null
+          cd build
+          set -o pipefail
+          xvfb-run -a timeout --kill-after=10s 120s ./gameplayfootball "$GITHUB_WORKSPACE/data/menu_smoke_quick_match.config" 2>&1 | tee "$GITHUB_WORKSPACE/native-capture/engine.log"
+          cd ..
+          test -s native-capture/geometry.csv
+          grep -qx CAPTURE_COMPLETE native-capture/geometry.csv
+      - name: Validate captured topology and frame data
+        run: |
+          python3 - <<'PY'
+          import csv, math, json
+          from pathlib import Path
+          from collections import Counter
+          p=Path('native-capture')
+          frames=[]; frame=None; meta=None; complete=False
+          for r in csv.reader((p/'geometry.csv').open()):
+              if r[0]=='META':meta={'height_scale':float(r[1]),'joints':int(r[2])}
+              elif r[0]=='FRAME':frame={'clip':r[1],'frame':int(r[2]),'joints':{},'parts':{}}
+              elif r[0]=='JOINT':
+                  assert frame is not None and len(r)==20
+                  assert all(math.isfinite(float(x)) for x in r[3:])
+                  frame['joints'][int(r[1])]=r[2]
+              elif r[0]=='PART':
+                  frame['parts'][int(r[1])]={'vertices':int(r[2]),'indices':int(r[3]),'seen':set(),'faces':None}
+              elif r[0]=='VERT':
+                  q=frame['parts'][int(r[1])]
+                  assert all(math.isfinite(float(x)) for x in r[3:])
+                  assert (len(r)-9)%2==0 and len(r)>9
+                  v=int(r[2]);assert v not in q['seen'];q['seen'].add(v)
+                  assert all(0<=int(x)<13 for x in r[9::2])
+                  assert abs(sum(map(float,r[10::2]))-1)<1e-4
+              elif r[0]=='INDEX':frame['parts'][int(r[1])]['faces']=list(map(int,r[2:]))
+              elif r[0]=='END_FRAME':
+                  assert len(frame['joints'])==13
+                  for q in frame['parts'].values():
+                      assert q['seen']==set(range(q['vertices']))
+                      assert len(q['faces'])==q['indices'] and len(q['faces'])%3==0
+                      assert all(0<=i<q['vertices'] for i in q['faces'])
+                  frames.append(frame);frame=None
+              elif r[0]=='CAPTURE_COMPLETE':complete=True
+          assert complete and meta['joints']==13 and len(frames)>6
+          counts=Counter(f['clip'] for f in frames)
+          assert len(counts)==6
+          first=frames[0]
+          report={**meta,'frames':len(frames),'frames_by_clip':dict(counts),'joint_order':first['joints'],'parts':len(first['parts']),'vertices':sum(q['vertices'] for q in first['parts'].values()),'triangles':sum(q['indices']//3 for q in first['parts'].values()),'source':'actual instrumented native engine, not Python reconstructed skinning','limitations':['Deterministic clips sampled during native model initialization, not an entire live match','No Blender comparison yet','Native renderer not captured; output is exact engine-computed geometry']}
+          (p/'report.json').write_text(json.dumps(report,indent=2))
+          print(json.dumps(report,indent=2))
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: horizon-native-geometry-capture
+          path: native-capture/
+          retention-days: 7
