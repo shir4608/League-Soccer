@@ -1,4 +1,4 @@
-name: Horizon Character Art - official CC0 assets
+name: Horizon Hand Integration - donor extraction
 on:
   push:
     branches: [horizon-blender-lab]
@@ -425,6 +425,34 @@ jobs:
               a=math.radians(deg);cam.location=target+Vector((math.sin(a),-math.cos(a),.03))*height*2
               aim(cam,target);scene.render.filepath=str(out/f'head-{deg}.png')
               bpy.ops.render.render(write_still=True)
+          # Export the original MPFB skin topology at neutral face weights.
+          # Include complete distal arms, so the exact wrist cut can be calibrated
+          # against the original League-Soccer arm rather than guessed here.
+          import gzip
+          assert src_uv is not None,'Missing source skin UVs'
+          human.data.calc_loop_triangles()
+          all_ids=sorted(body)
+          index={v:i for i,v in enumerate(all_ids)}
+          skin_tri=[]
+          for tri in human.data.loop_triangles:
+              if all(i in body for i in tri.vertices):
+                  skin_tri.append({'v':[index[i] for i in tri.vertices],
+                                   'uv':[list(src_uv.data[j].uv) for j in tri.loops]})
+          world=[human.matrix_world@base[i] for i in all_ids]
+          # Match glTF Y-up coordinates and texture convention.
+          pos=[[float(v.x),float(v.z),float(-v.y)] for v in world]
+          for tri in skin_tri: tri['uv']=[[u,1-v] for u,v in tri['uv']]
+          xmin=min(v[0] for v in pos);xmax=max(v[0] for v in pos)
+          assert xmin<-.25 and xmax>.25,(xmin,xmax)
+          assert len(skin_tri)>5000
+          donor={'source':'MPFB2 CC0 human basemesh','coordinates':'glTF Y up, meters',
+                 'positions':pos,'triangles':skin_tri,'skin_asset':skin_path.stem,
+                 'left_right_extents':[xmin,xmax],'source_macro':'same neutral donor as Art 002',
+                 'intended_use':'wrist cut and fitting to existing elbow joints; no new bones'}
+          with gzip.open(out/'hand-donor-skin.json.gz','wt',encoding='utf-8') as stream:
+              json.dump(donor,stream,separators=(',',':'))
+          print('HORIZON_HAND_DONOR',json.dumps({'vertices':len(pos),'triangles':len(skin_tri),
+                                              'x_extents':[xmin,xmax],'uv_preserved':True}))
           PY
           blender --background --python-exit-code 1 --python /tmp/mpfb_test.py
       - uses: actions/upload-artifact@v4
