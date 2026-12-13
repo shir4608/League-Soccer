@@ -20,7 +20,7 @@ jobs:
       - name: Install MPFB from Blender Extensions
         run: |
           blender --version
-          blender --background --command extension repo-sync
+          blender --background --command extension sync
           blender --background --command extension install --enable mpfb
       - name: Run documented human and morph API
         run: |
