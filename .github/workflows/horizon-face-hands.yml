@@ -1,0 +1,203 @@
+name: Horizon face and hands review
+on:
+  push:
+    branches: [horizon-blender-lab]
+    paths: ['.github/workflows/horizon-face-hands.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+jobs:
+  review:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: horizon-native-rig-reconstruction
+          run-id: 49158635577
+          github-token: ${{ github.token }}
+          path: verified
+      - name: Install Blender and donor anatomy
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y blender python3-numpy
+          mkdir -p review
+          curl -fL --retry 3 https://raw.githubusercontent.com/makehumancommunity/makehuman/master/makehuman/data/3dobjs/base.obj -o base.obj
+          sha256sum base.obj > review/donor-sha256.txt
+      - name: Replace only face and hands
+        run: |
+          cat >/tmp/edit.py <<'PY'
+          import bpy,bmesh,math,json,hashlib
+          from pathlib import Path
+          from mathutils import Vector
+          out=Path('review').resolve()
+          bpy.ops.wm.open_mainfile(filepath=str(Path('verified/native-rig-master.blend').resolve()))
+          rig=bpy.data.objects['NativePlayer']
+          rig.animation_data.action=None
+          for t in rig.animation_data.nla_tracks:t.mute=True
+          rig.location=(0,0,0)
+          for b in rig.pose.bones:b.matrix_basis.identity()
+          bpy.context.view_layer.update()
+          parts={int(o.name.split()[-1]):o for o in bpy.context.scene.objects if o.type=='MESH' and o.parent==rig}
+          assert len(parts)==12
+          def sig(o):
+              return hashlib.sha256(repr(([tuple(v.co) for v in o.data.vertices],[tuple(p.vertices) for p in o.data.polygons],[[ (g.group,g.weight) for g in v.groups] for v in o.data.vertices],[m.name for m in o.data.materials])).encode()).hexdigest()
+          protected={i:sig(o) for i,o in parts.items() if i not in (6,7,8)}
+          bones={b.name:tuple(tuple(row) for row in b.matrix_local) for b in rig.data.bones}
+          acts=sorted(a.name for a in bpy.data.actions)
+          assert len(bones)==13 and len(acts)==5
+          verts=[];groups={};g=''
+          for l in Path('base.obj').read_text().splitlines():
+              a=l.split()
+              if not a:continue
+              if a[0]=='v':verts.append(Vector(tuple(map(float,a[1:4]))))
+              elif a[0]=='g':g=a[1]
+              elif a[0]=='f':groups.setdefault(g,[]).append(tuple(int(x.split('/')[0])-1 for x in a[1:]))
+          def donor(name):
+              bm=bmesh.new();ids={i for f in groups[name] for i in f}
+              vv={i:bm.verts.new(verts[i]) for i in sorted(ids)}
+              for f in groups[name]:
+                  try:bm.faces.new([vv[i] for i in f])
+                  except ValueError:pass
+              return bm
+          def clip(bm,p,n,positive):
+              bmesh.ops.bisect_plane(bm,geom=list(bm.verts)+list(bm.edges)+list(bm.faces),dist=1e-6,plane_co=p,plane_no=n,clear_inner=positive,clear_outer=not positive)
+              bad=[v for v in bm.verts if not v.link_faces]
+              if bad:bmesh.ops.delete(bm,geom=bad,context='VERTS')
+              assert len(bm.faces)>0
+          def center(ps):return sum(ps,Vector())/len(ps)
+          def bounds(ps):
+              return [Vector(tuple(fn(p[i] for p in ps) for i in range(3))) for fn in (min,max)]
+          def ring(bm,p,n):
+              r=[v.co.copy() for v in bm.verts if abs((v.co-p).dot(n))<1e-5]
+              assert len(r)>=3
+              return r
+          def trim(o,z,keep_upper):
+              bm=bmesh.new();bm.from_mesh(o.data)
+              p=Vector((0,0,z));n=Vector((0,0,1))
+              clip(bm,p,n,keep_upper);r=ring(bm,p,n)
+              bm.to_mesh(o.data);bm.free();o.data.update()
+              return r
+          def bone_at(o,p):
+              v=min(o.data.vertices,key=lambda v:(v.co-p).length_squared)
+              return o.vertex_groups[max(v.groups,key=lambda g:g.weight).group].name
+          def mat(name,c,rough):
+              m=bpy.data.materials.new(name);m.use_nodes=True
+              p=m.node_tree.nodes['Principled BSDF'];p.inputs['Base Color'].default_value=(*c,1);p.inputs['Roughness'].default_value=rough
+              return m
+          def make(name,bm,ref,bone,mats):
+              # New pieces retain original local coordinate system and existing joint.
+              bmesh.ops.recalc_face_normals(bm,faces=list(bm.faces))
+              me=bpy.data.meshes.new(name);bm.to_mesh(me);bm.free();me.update()
+              o=bpy.data.objects.new(name,me);bpy.context.scene.collection.objects.link(o)
+              o.parent=rig;o.matrix_parent_inverse=ref.matrix_parent_inverse.copy();o.matrix_basis=ref.matrix_basis.copy()
+              for m in mats:me.materials.append(m)
+              o.vertex_groups.new(name=bone).add(list(range(len(me.vertices))),1,'REPLACE')
+              o.modifiers.new('Original rig','ARMATURE').object=rig
+              for p in me.polygons:p.use_smooth=True
+              return o
+          skin=mat('Review skin',(.39,.23,.16),.72)
+          white=mat('Sclera',(.60,.59,.54),.4)
+          iris=mat('Iris',(.045,.026,.017),.32)
+          old=parts[8];lo,hi=bounds([v.co.copy() for v in old.data.vertices])
+          z=lo.z+.065
+          headbone=bone_at(old,Vector((0,(lo.y+hi.y)/2,hi.z)))
+          r=trim(old,z,False);tgt=center(r);rl,rh=bounds(r)
+          bm=donor('body');p=Vector((0,6.20,0));n=Vector((0,1,0))
+          clip(bm,p,n,True);sr=ring(bm,p,n);anc=center(sr);sl,sh=bounds(sr)
+          dl,dh=bounds([v.co for v in bm.verts]);sx=(hi.x-lo.x)/(dh.x-dl.x);sz=(hi.z-z)/(dh.y-p.y)
+          def hpos(v):
+              t=max(0,min(1,(v.y-p.y)/.55));t=t*t*(3-2*t)
+              wx=(rh.x-rl.x)/max(1e-6,sh.x-sl.x);wy=(rh.y-rl.y)/max(1e-6,sh.z-sl.z)
+              return Vector((tgt.x+(v.x-anc.x)*(wx*(1-t)+sx*t),tgt.y-(v.z-anc.z)*(wy*(1-t)+sx*t),z+(v.y-p.y)*sz))
+          for v in bm.verts:v.co=hpos(v.co.copy())
+          head=make('Anatomical head',bm,old,headbone,[skin])
+          replacements=[head]
+          for name in ('helper-l-eye','helper-r-eye'):
+              bm=donor(name);front=max(v.co.z for v in bm.verts)
+              for f in bm.faces:f.material_index=int(sum(v.co.z for v in f.verts)/len(f.verts)>front-.035)
+              for v in bm.verts:v.co=hpos(v.co.copy())
+              replacements.append(make(name,bm,old,headbone,[white,iris]))
+          hands=[]
+          for i in (6,7):
+              ref=parts[i];lo,hi=bounds([v.co.copy() for v in ref.data.vertices])
+              side=1 if (lo.x+hi.x)>0 else -1
+              z=lo.z+.10
+              bone=bone_at(ref,Vector(((lo.x+hi.x)/2,(lo.y+hi.y)/2,lo.z)))
+              r=trim(ref,z,True);tgt=center(r);rl,rh=bounds(r)
+              bm=donor('body');p=Vector((side*4.30,2.52,1.69));n=Vector((side*.44,-.80,1.13)).normalized()
+              clip(bm,p,n,True)
+              unseen=set(bm.verts);comps=[]
+              while unseen:
+                  v=unseen.pop();stack=[v];comp=[v]
+                  while stack:
+                      v=stack.pop()
+                      for e in v.link_edges:
+                          w=e.other_vert(v)
+                          if w in unseen:unseen.remove(w);comp.append(w);stack.append(w)
+                  comps.append(comp)
+              tip=Vector((side*4.75,1.25,2.95))
+              keep=set(min(comps,key=lambda c:min((v.co-tip).length_squared for v in c)))
+              bad=[v for v in bm.verts if v not in keep]
+              if bad:bmesh.ops.delete(bm,geom=bad,context='VERTS')
+              assert len(bm.faces)>100
+              sr=ring(bm,p,n);anc=center(sr)
+              u=Vector((-side*.35,.1,.8));u=(u-n*u.dot(n)).normalized();w=n.cross(u).normalized()
+              def local(v):return Vector(((v-anc).dot(u),(v-anc).dot(w),(v-anc).dot(n)))
+              sl,sh=bounds([local(v) for v in sr]);dl,dh=bounds([local(v.co) for v in bm.verts])
+              scale=.165/max(.1,dh.z);sx=(rh.x-rl.x)/max(.001,sh.x-sl.x);sy=(rh.y-rl.y)/max(.001,sh.y-sl.y)
+              for v in bm.verts:
+                  q=local(v.co.copy());t=max(0,min(1,q.z/.4));t=t*t*(3-2*t)
+                  v.co=Vector((tgt.x-side*q.x*(sx*(1-t)+scale*t),tgt.y+q.y*(sy*(1-t)+scale*t),z-q.z*scale))
+              ob=make('Anatomical hand '+str(i),bm,ref,bone,[skin]);hands.append(ob);replacements.append(ob)
+          assert protected=={i:sig(parts[i]) for i in protected}
+          assert bones=={b.name:tuple(tuple(row) for row in b.matrix_local) for b in rig.data.bones}
+          assert acts==sorted(a.name for a in bpy.data.actions)
+          scene=bpy.context.scene
+          for t in rig.animation_data.nla_tracks:t.mute=False
+          bpy.ops.wm.save_as_mainfile(filepath=str(out/'horizon-face-hands.blend'))
+          bpy.ops.export_scene.gltf(filepath=str(out/'horizon-face-hands.glb'),export_format='GLB',export_animations=True)
+          for t in rig.animation_data.nla_tracks:t.mute=True
+          rig.animation_data.action=None
+          for b in rig.pose.bones:b.matrix_basis.identity()
+          bpy.context.view_layer.update()
+          scene.render.engine='CYCLES';scene.cycles.device='CPU';scene.cycles.samples=20;scene.cycles.use_denoising=True
+          scene.render.resolution_x=800;scene.render.resolution_y=800;scene.render.resolution_percentage=100
+          scene.world=bpy.data.worlds.new('Review');scene.world.use_nodes=True
+          scene.world.node_tree.nodes['Background'].inputs[0].default_value=(.14,.15,.17,1)
+          scene.world.node_tree.nodes['Background'].inputs[1].default_value=.5
+          def aim(o,p):o.rotation_euler=(p-o.location).to_track_quat('-Z','Y').to_euler()
+          target=Vector((0,0,1))
+          for loc,energy,size in [((-2,-3,4),450,3),((2,-2,2),230,2),((0,2,3),350,2)]:
+              d=bpy.data.lights.new('Studio','AREA');d.energy=energy;d.size=size
+              o=bpy.data.objects.new('Studio',d);scene.collection.objects.link(o);o.location=loc;aim(o,target)
+          cam=bpy.data.objects.new('Review',bpy.data.cameras.new('Review'));scene.collection.objects.link(cam);scene.camera=cam;cam.data.type='ORTHO'
+          def point(o):return o.matrix_world@center([v.co.copy() for v in o.data.vertices])
+          def render(name,p,scale,angle=0):
+              a=math.radians(angle);cam.location=p+Vector((3*math.sin(a),-3*math.cos(a),.05));aim(cam,p);cam.data.ortho_scale=scale
+              scene.render.filepath=str(out/(name+'.png'));bpy.ops.render.render(write_still=True)
+          render('face-front',point(head),.37);render('face-34',point(head),.37,45);render('face-profile',point(head),.37,90)
+          for i,o in enumerate(hands):render('hand-'+str(i),point(o),.25,30)
+          allpoints=[o.matrix_world@v.co for o in list(parts.values())+replacements for v in o.data.vertices]
+          ll,hh=bounds(allpoints);render('full',(ll+hh)/2,(hh.z-ll.z)*1.13)
+          checks=[]
+          for a in bpy.data.actions:
+              rig.animation_data.action=a
+              for f in (int(a.frame_range[0]),int(sum(a.frame_range)/2),int(a.frame_range[1])):
+                  scene.frame_set(f);bpy.context.view_layer.update()
+                  dg=bpy.context.evaluated_depsgraph_get()
+                  for o in replacements:
+                      ev=o.evaluated_get(dg);me=ev.to_mesh()
+                      assert all(math.isfinite(k) for v in me.vertices for k in v.co)
+                      ev.to_mesh_clear()
+                  checks.append([a.name,f])
+          (out/'report.json').write_text(json.dumps({'protected_parts':sorted(protected),'bones':list(bones),'actions':acts,'new_meshes':{o.name:len(o.data.vertices) for o in replacements},'checks':checks,'limits':['Anatomical test only; neck/wrist seams require visual review','13 bone test rig, no independent hand or finger animation','No Godot patch','MakeHuman donor base asset; CC0 attribution retained']},indent=2))
+          PY
+          blender --background --python-exit-code 1 --python /tmp/edit.py
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: horizon-face-hands-review
+          path: review/
+          if-no-files-found: error
