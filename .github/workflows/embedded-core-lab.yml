@@ -1,0 +1,92 @@
+name: Horizon Embedded Core 0.1 - load probe
+on:
+  push:
+    branches: [godot-bridge-lab]
+    paths:
+      - 'labs/embedded-core/**'
+      - '.github/workflows/embedded-core-lab.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+jobs:
+  probe:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: league-live-native-arm64
+          path: native-artifact
+          github-token: ${{ github.token }}
+          run-id: 49072060432
+      - name: Install pinned toolchain
+        run: |
+          set -euxo pipefail
+          sdk="$ANDROID_HOME"
+          "$sdk/cmdline-tools/latest/bin/sdkmanager" "platforms;android-35" "build-tools;35.0.1" "ndk;27.2.12479018"
+          echo "ANDROID_NDK_ROOT=$sdk/ndk/27.2.12479018" >> "$GITHUB_ENV"
+          echo "ANDROID_NDK_HOME=$sdk/ndk/27.2.12479018" >> "$GITHUB_ENV"
+          python3 -m pip install --break-system-packages scons==4.8.1
+          git clone --depth 1 --branch godot-4.3-stable https://github.com/godotengine/godot-cpp.git labs/embedded-core/godot-cpp
+          wget -q https://github.com/godotengine/godot-builds/releases/download/4.6-stable/Godot_v4.6-stable_linux.x86_64.zip -O /tmp/godot.zip
+          unzip -q /tmp/godot.zip -d /tmp/godot
+          chmod +x /tmp/godot/Godot_v4.6-stable_linux.x86_64
+          echo "/tmp/godot" >> "$GITHUB_PATH"
+          wget -q https://github.com/godotengine/godot-builds/releases/download/4.6-stable/Godot_v4.6-stable_export_templates.tpz -O /tmp/templates.zip
+          unzip -q /tmp/templates.zip -d /tmp/godot-templates
+          mkdir -p "$HOME/.local/share/godot/export_templates/4.6.stable"
+          cp /tmp/godot-templates/templates/android_debug.apk "$HOME/.local/share/godot/export_templates/4.6.stable/"
+          cp /tmp/godot-templates/templates/android_release.apk "$HOME/.local/share/godot/export_templates/4.6.stable/"
+      - name: Build GDExtension and reuse original native library
+        run: |
+          set -euxo pipefail
+          core="$(find native-artifact -type f -name libmain.so -print -quit)"
+          test -n "$core"
+          cp "$core" labs/embedded-core/project/bin/libfootball_core.so
+          cd labs/embedded-core
+          scons platform=android arch=arm64 target=template_debug android_api_level=28 -j 4 2>&1 | tee build.log
+          test -f project/bin/libembedded_probe.so
+          readelf -h project/bin/libembedded_probe.so | tee extension-elf.txt
+          readelf -d project/bin/libfootball_core.so | tee core-dependencies.txt
+          readelf -lW project/bin/libfootball_core.so | tee core-segments.txt
+          readelf -Ws project/bin/libfootball_core.so | grep -E ' (SDL_main|soccerhype_snapshot|JNI_OnLoad)$'
+      - name: Export Godot APK
+        run: |
+          set -euxo pipefail
+          mkdir -p "$HOME/.config/godot" "$HOME/.android"
+          keytool -genkeypair -keystore "$HOME/.android/debug.keystore" -storepass android -keypass android -alias androiddebugkey -dname "CN=Horizon Embedded Lab" -keyalg RSA -keysize 2048 -validity 10000 -noprompt
+          java_dir="$(dirname "$(dirname "$(readlink -f "$(command -v javac)")")")"
+          printf '[gd_resource type="EditorSettings" format=3]\n\n[resource]\nexport/android/android_sdk_path = "%s"\nexport/android/java_sdk_path = "%s"\nexport/android/debug_keystore = "%s"\n' "$ANDROID_HOME" "$java_dir" "$HOME/.android/debug.keystore" > "$HOME/.config/godot/editor_settings-4.6.tres"
+          export GODOT_ANDROID_KEYSTORE_DEBUG_PATH="$HOME/.android/debug.keystore"
+          export GODOT_ANDROID_KEYSTORE_DEBUG_USER=androiddebugkey
+          export GODOT_ANDROID_KEYSTORE_DEBUG_PASSWORD=android
+          cd labs/embedded-core
+          godot=Godot_v4.6-stable_linux.x86_64
+          "$godot" --headless --path project --editor --import --quit 2>&1 | tee import.log
+          "$godot" --headless --path project --export-debug Android "$PWD/Horizon-Embedded-Core-0.1.apk" 2>&1 | tee export.log
+          test -s Horizon-Embedded-Core-0.1.apk
+          python3 - <<'PY'
+          from zipfile import ZipFile
+          with ZipFile("Horizon-Embedded-Core-0.1.apk") as z:
+              for path in ("lib/arm64-v8a/libembedded_probe.so","lib/arm64-v8a/libfootball_core.so"):
+                  assert path in z.namelist(), path
+              assert z.testzip() is None
+              print("Both native libraries packaged; APK bytes verified")
+          PY
+          "$ANDROID_HOME/build-tools/35.0.1/apksigner" verify --verbose Horizon-Embedded-Core-0.1.apk
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Horizon-Embedded-Core-0.1-APK
+          path: labs/embedded-core/Horizon-Embedded-Core-0.1.apk
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: embedded-core-diagnostics
+          path: |
+            labs/embedded-core/*.log
+            labs/embedded-core/*-elf.txt
+            labs/embedded-core/core-*.txt
+          if-no-files-found: warn
