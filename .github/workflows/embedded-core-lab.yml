@@ -48,7 +48,8 @@ jobs:
           cd labs/embedded-core
           test -x "$ANDROID_NDK_ROOT/toolchains/llvm/prebuilt/linux-x86_64/bin/clang++"
           # Godot-cpp 4.3 otherwise overrides ANDROID_NDK_ROOT with its old SDK default.
-          scons ANDROID_HOME= platform=android arch=arm64 target=template_debug android_api_level=28 -j 4 2>&1 | tee build.log
+          scons ANDROID_HOME= platform=android arch=arm64 target=template_debug android_api_level=28 -j 4 project/bin/libembedded_probe.so 2>&1 | tee build.log
+          ls -lah project/bin
           test -f project/bin/libembedded_probe.so
           readelf -h project/bin/libembedded_probe.so | tee extension-elf.txt
           readelf -d project/bin/libfootball_core.so | tee core-dependencies.txt

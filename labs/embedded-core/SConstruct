@@ -2,4 +2,6 @@
 env = SConscript("godot-cpp/SConstruct")
 env.Append(CPPPATH=["src"])
 env.Append(LIBS=["dl"])
-env.SharedLibrary("project/bin/libembedded_probe", Glob("src/*.cpp"))
+env.Append(LINKFLAGS=["-Wl,-z,max-page-size=16384"])
+library = env.SharedLibrary("project/bin/libembedded_probe.so", source=Glob("src/*.cpp"))
+Default(library)
