@@ -1,0 +1,106 @@
+name: Horizon MPFB2 API test
+on:
+  push:
+    branches: [horizon-blender-lab]
+    paths: ['.github/workflows/horizon-mpfb2.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  mpfb:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - name: Install official Blender 4.2 LTS
+        run: |
+          mkdir -p review
+          curl -fL --retry 3 https://download.blender.org/release/Blender4.2/blender-4.2.3-linux-x64.tar.xz -o /tmp/blender.tar.xz
+          tar -xf /tmp/blender.tar.xz -C /tmp
+          echo "/tmp/blender-4.2.3-linux-x64" >> "$GITHUB_PATH"
+      - name: Install MPFB from Blender Extensions
+        run: |
+          blender --version
+          blender --background --command extension repo-sync
+          blender --background --command extension install --enable mpfb
+      - name: Run documented human and morph API
+        run: |
+          cat > /tmp/mpfb_test.py <<'PY'
+          import bpy, sys, importlib, os, json, math
+          from pathlib import Path
+          from mathutils import Vector
+          out=Path.cwd()/'review'
+          addons=bpy.context.preferences.addons
+          enabled=[a.module for a in addons if a.module.endswith('.mpfb') or a.module=='mpfb']
+          if not enabled:
+              for key in ('bl_ext.blender_org.mpfb','mpfb'):
+                  try:
+                      bpy.ops.preferences.addon_enable(module=key)
+                      if key in addons:break
+                  except Exception as e:print(key,str(e))
+          def resolve(s,k):
+              for n in tuple(sys.modules):
+                  if n.endswith(s):
+                      return getattr(importlib.import_module(n),k)
+              raise RuntimeError('Missing MPFB API: '+s)
+          H=resolve('mpfb.services.humanservice','HumanService')
+          T=resolve('mpfb.services.targetservice','TargetService')
+          L=resolve('mpfb.services.locationservice','LocationService')
+          P=resolve('mpfb.entities.objectproperties','HumanObjectProperties')
+          bpy.ops.object.select_all(action='SELECT')
+          bpy.ops.object.delete(use_global=False)
+          human=H.create_human()
+          P.set_value('gender',0.0,entity_reference=human)
+          T.reapply_macro_details(human)
+          root=L.get_mpfb_data('targets')
+          applied=[]
+          for name,value in [('nose-volume-incr',.35),('nose-scale-horiz-incr',.45)]:
+              path=os.path.join(root,'nose',name+'.target.gz')
+              assert os.path.isfile(path),path
+              T.load_target(human,path,weight=value)
+              applied.append([name,value])
+          bpy.context.view_layer.update()
+          report={'blender':bpy.app.version_string,'generator':H.__module__,'vertices':len(human.data.vertices),'morphs':applied,'shape_keys':[k.name for k in human.data.shape_keys.key_blocks] if human.data.shape_keys else []}
+          assert report['vertices']>10000
+          # Save the genuine editable MPFB asset, separate from the game.
+          bpy.ops.wm.save_as_mainfile(filepath=str(out/'mpfb-donor.blend'))
+          (out/'report.json').write_text(json.dumps(report,indent=2))
+          print(json.dumps(report,indent=2))
+          # Render a face study using the evaluated MPFB mesh.
+          # Hide helper vertices by masking non-body groups when present.
+          scene=bpy.context.scene
+          scene.render.engine='CYCLES'
+          scene.cycles.device='CPU'
+          scene.cycles.samples=48
+          scene.cycles.use_denoising=False
+          scene.render.resolution_x=720
+          scene.render.resolution_y=720
+          scene.render.resolution_percentage=100
+          scene.world=bpy.data.worlds.new('Studio')
+          scene.world.use_nodes=True
+          scene.world.node_tree.nodes['Background'].inputs[1].default_value=.45
+          dg=bpy.context.evaluated_depsgraph_get()
+          ev=human.evaluated_get(dg)
+          pts=[ev.matrix_world@v.co for v in ev.data.vertices]
+          lo=Vector(tuple(min(p[i] for p in pts) for i in range(3)))
+          hi=Vector(tuple(max(p[i] for p in pts) for i in range(3)))
+          height=hi.z-lo.z
+          target=Vector(((lo.x+hi.x)/2,(lo.y+hi.y)/2,hi.z-height*.075))
+          def aim(o,p):o.rotation_euler=(p-o.location).to_track_quat('-Z','Y').to_euler()
+          for offset,power in [((-1,-2,1),350),((1,-1,.6),170),((0,1,1),250)]:
+              d=bpy.data.lights.new('Studio','AREA');d.energy=power*height**2;d.size=height
+              o=bpy.data.objects.new('Studio',d);scene.collection.objects.link(o);o.location=target+Vector(offset)*height;aim(o,target)
+          cam=bpy.data.objects.new('Camera',bpy.data.cameras.new('Camera'))
+          scene.collection.objects.link(cam);scene.camera=cam;cam.data.type='ORTHO';cam.data.ortho_scale=height*.24
+          for deg in (0,40,90):
+              a=math.radians(deg);cam.location=target+Vector((math.sin(a),-math.cos(a),.03))*height*2
+              aim(cam,target);scene.render.filepath=str(out/f'face-{deg}.png')
+              bpy.ops.render.render(write_still=True)
+          PY
+          blender --background --python-exit-code 1 --python /tmp/mpfb_test.py
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: horizon-mpfb2-review
+          path: review/
+          if-no-files-found: warn
+          retention-days: 7
