@@ -140,7 +140,13 @@ jobs:
           sub=body.modifiers.new('Continuous athletic silhouette','SUBSURF')
           sub.subdivision_type='CATMULL_CLARK'; sub.levels=1; sub.render_levels=1
           bpy.ops.object.modifier_move_up(modifier=sub.name)
-          bpy.ops.object.modifier_apply(modifier=sub.name)
+          # Preserve morph targets: do not bake topology-changing modifiers on meshes with keys.
+          # Keep smoothing for Blender preview only in this case.
+          has_shape_keys=body.data.shape_keys is not None
+          if not has_shape_keys:
+              bpy.ops.object.modifier_apply(modifier=sub.name)
+          else:
+              print('Shape keys present: subdivision retained for preview, not baked into GLB')
           body.data.update()
           # Add restrained cloth folds to the torso and shorts; leave shared skin seams intact.
           v_mats=[set() for _ in body.data.vertices]
@@ -282,7 +288,7 @@ jobs:
           bpy.ops.wm.save_as_mainfile(filepath=str(out/'remodel-02.blend'))
           bpy.ops.export_scene.gltf(filepath=str(out/'remodel-02.glb'),export_format='GLB',export_animations=True)
           src=signature(source); dst=signature(out/'remodel-02.glb')
-          report={'source':src,'export':dst,'joint_names_match':all(set(x)==set(src['joints'][0]) for x in dst['joints']) and bool(dst['joints']),'animation_names_match':src['actions']==dst['actions'],'source_sha256':hashlib.sha256(source.read_bytes()).hexdigest(),'head_faces':len(faces),'body_vertices':len(body.data.vertices),'body_faces':len(body.data.polygons),'hair_faces':len(hm.polygons),'limitations':['first look-development prototype','13-bone test rig, not original 36-bone engine rig','body welded and subdivided, original weight fields interpolated; not a completely new anatomy','sculpted crop prototype; visual review and deformation tests required']}
+          report={'source':src,'export':dst,'joint_names_match':all(set(x)==set(src['joints'][0]) for x in dst['joints']) and bool(dst['joints']),'animation_names_match':src['actions']==dst['actions'],'source_sha256':hashlib.sha256(source.read_bytes()).hexdigest(),'head_faces':len(faces),'subdivision_baked':not has_shape_keys,'body_vertices':len(body.data.vertices),'body_faces':len(body.data.polygons),'hair_faces':len(hm.polygons),'limitations':['first look-development prototype','13-bone test rig, not original 36-bone engine rig','body welded and subdivided, original weight fields interpolated; not a completely new anatomy','sculpted crop prototype; visual review and deformation tests required']}
           (out/'report.json').write_text(json.dumps(report,indent=2))
           print(json.dumps(report,indent=2))
           # Render on rest pose for anatomy inspection and idle for animation preview.
