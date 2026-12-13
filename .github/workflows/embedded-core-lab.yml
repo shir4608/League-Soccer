@@ -39,6 +39,11 @@ jobs:
           mkdir -p "$HOME/.local/share/godot/export_templates/4.6.stable"
           cp /tmp/godot-templates/templates/android_debug.apk "$HOME/.local/share/godot/export_templates/4.6.stable/"
           cp /tmp/godot-templates/templates/android_release.apk "$HOME/.local/share/godot/export_templates/4.6.stable/"
+      - name: Cache Android GDExtension binary
+        uses: actions/cache@v4
+        with:
+          path: labs/embedded-core/project/bin/libembedded_probe.so
+          key: embedded-probe-arm64-ndk27-godotcpp43-v1-${{ hashFiles('labs/embedded-core/SConstruct', 'labs/embedded-core/src/**') }}
       - name: Build GDExtension and reuse original native library
         run: |
           set -euxo pipefail
@@ -48,16 +53,24 @@ jobs:
           cd labs/embedded-core
           test -x "$ANDROID_NDK_ROOT/toolchains/llvm/prebuilt/linux-x86_64/bin/clang++"
           # Godot-cpp 4.3 otherwise overrides ANDROID_NDK_ROOT with its old SDK default.
-          scons ANDROID_HOME= platform=android arch=arm64 target=template_debug android_api_level=28 -j 4 project/bin/libembedded_probe.so 2>&1 | tee build.log
+          if [ ! -s project/bin/libembedded_probe.so ]; then
+            scons ANDROID_HOME= platform=android arch=arm64 target=template_debug android_api_level=28 -j 4 project/bin/libembedded_probe.so 2>&1 | tee build.log
+          fi
           ls -lah project/bin
           test -f project/bin/libembedded_probe.so
-          # The Linux editor also imports the extension before Android export.
-          scons platform=linux arch=x86_64 target=template_debug -j 4 project/bin/libembedded_probe_linux.so 2>&1 | tee linux-build.log
-          test -f project/bin/libembedded_probe_linux.so
+          # Android-only extension: Linux editor may log missing host library; do not load it.
           readelf -h project/bin/libembedded_probe.so | tee extension-elf.txt
           readelf -d project/bin/libfootball_core.so | tee core-dependencies.txt
           readelf -lW project/bin/libfootball_core.so | tee core-segments.txt
           readelf -Ws project/bin/libfootball_core.so | grep -E ' (SDL_main|soccerhype_snapshot|JNI_OnLoad)$'
+      - name: Preserve compiled Android libraries before export
+        uses: actions/upload-artifact@v4
+        with:
+          name: embedded-core-native-binaries
+          path: |
+            labs/embedded-core/project/bin/libembedded_probe.so
+            labs/embedded-core/project/bin/libfootball_core.so
+          if-no-files-found: error
       - name: Export Godot APK
         run: |
           set -euxo pipefail
@@ -70,7 +83,15 @@ jobs:
           export GODOT_ANDROID_KEYSTORE_DEBUG_PASSWORD=android
           cd labs/embedded-core
           godot=Godot_v4.6-stable_linux.x86_64
+          # Import with the extension descriptor temporarily absent: editor must not load ARM code.
+          mv project/bin/probe.gdextension probe.gdextension.staged
+          trap 'mv -f probe.gdextension.staged project/bin/probe.gdextension 2>/dev/null || true' EXIT
           "$godot" --headless --path project --editor --import --quit 2>&1 | tee import.log
+          mv probe.gdextension.staged project/bin/probe.gdextension
+          trap - EXIT
+          # Register the Android-only descriptor for the exporter (no Linux library needed).
+          mkdir -p project/.godot
+          printf 'res://bin/probe.gdextension\n' > project/.godot/extension_list.cfg
           "$godot" --headless --verbose --path project --export-debug Android "$PWD/Horizon-Embedded-Core-0.1.apk" 2>&1 | tee export.log
           test -s Horizon-Embedded-Core-0.1.apk
           python3 - <<'PY'
