@@ -1,4 +1,4 @@
-name: Horizon Character Art Studio - male face studies
+name: Horizon Character Art Studio - groom and skin studies
 on:
   push:
     branches: [horizon-blender-lab]
@@ -461,10 +461,105 @@ jobs:
                   for k in list(obj.data.shape_keys.key_blocks)[1:]: k.value=weights.get(k.name,0)
               bpy.context.view_layer.update()
               return weights
+          # Build independent, fully morph-compatible groom meshes. Original exported face stays intact.
+          library_dir=out/'groom-library'
+          library_dir.mkdir(exist_ok=True)
+          hair_library={'short02':fitted[0][1]}
+          groom_report={}
+          for k in keys:
+              if k.name in exported: k.value=0
+          human.hide_set(False)
+          for stem in ('short01','short03','short04','afro01'):
+              p=locate(stem,'.mhclo')
+              src=H.add_mhclo_asset(str(p),human,asset_type='Hair',subdiv_levels=0,material_type='GAMEENGINE',set_up_rigging=False)
+              assert src and src.type=='MESH' and len(src.data.vertices)>0,stem
+              mapping=Mhclo()
+              mapping.load(str(p));mapping.clothes=src
+              assert len(mapping.verts)==len(src.data.vertices)
+              C.fit_clothes_to_human(src,human,mhclo=mapping,set_parent=False)
+              neutral=snapshot(src)
+              dst=src.copy();dst.data=src.data.copy()
+              bpy.context.collection.objects.link(dst)
+              dst.parent=None;dst.matrix_world=human.matrix_world.copy()
+              dst.name='HorizonHair_'+stem
+              dst.data.name=dst.name+'Mesh'
+              dst.modifiers.clear()
+              if dst.data.shape_keys: dst.shape_key_clear()
+              for v,pnt in zip(dst.data.vertices,neutral): v.co=pnt
+              dst.data.update();dst.shape_key_add(name='Basis')
+              for name in exported:
+                  keys[name].value=1
+                  bpy.context.view_layer.update()
+                  C.fit_clothes_to_human(src,human,mhclo=mapping,set_parent=False)
+                  pts=snapshot(src)
+                  sk=dst.shape_key_add(name=name)
+                  for v,pnt in zip(sk.data,pts): v.co=pnt
+                  sk.value=0;keys[name].value=0
+              C.fit_clothes_to_human(src,human,mhclo=mapping,set_parent=False)
+              src.hide_render=True;src.hide_set(True)
+              movement=max((k.data[i].co-neutral[i]).length for k in list(dst.data.shape_keys.key_blocks)[1:] for i in range(len(neutral)))
+              assert movement>1e-5,(stem,movement)
+              hair_library[stem]=dst;objects.append(dst)
+              dst.hide_render=False;dst.hide_set(False)
+              bpy.ops.object.select_all(action='DESELECT');dst.select_set(True);bpy.context.view_layer.objects.active=dst
+              hair_file=library_dir/(stem+'.glb')
+              bpy.ops.export_scene.gltf(filepath=str(hair_file),export_format='GLB',use_selection=True,export_apply=False,export_morph=True,export_animations=False)
+              with hair_file.open('rb') as fh:
+                  fh.read(12);size,typ=struct.unpack('<I4s',fh.read(8));data_h=json.loads(fh.read(size))
+              assert len(data_h['meshes'])==1
+              assert set(data_h['meshes'][0].get('extras',{}).get('targetNames',[]))==set(exported),stem
+              groom_report[stem]={'vertices':len(neutral),'morphs':len(exported),'max_delta':movement,'license':'CC0'}
+              dst.hide_render=True;dst.hide_set(True)
+          human.hide_render=True;human.hide_set(True)
+          # Keep official texture variations as independent material data.
+          original_skin=head.data.materials[0].copy()
+          skin_library={'middleage_caucasian_male':original_skin}
+          for stem in ('young_caucasian_male2','young_african_male','young_asian_male'):
+              p=locate(stem,'.mhmat')
+              H.set_character_skin(str(p),human,skin_type='GAMEENGINE',material_instances=False)
+              m=human.data.materials[0].copy()
+              m.name='HorizonSkin_'+stem
+              skin_library[stem]=m
+          looks={
+           '00-neutral':('short02','middleage_caucasian_male'),
+           '01-wonderkid':('short01','young_caucasian_male2'),
+           '02-powerhouse':('afro01','young_african_male'),
+           '03-sharp':('short04','young_asian_male')
+          }
+          def select_look(label):
+              hair,skin=looks[label]
+              for stem,obj in hair_library.items():
+                  obj.hide_render=stem!=hair;obj.hide_set(stem!=hair)
+              head.data.materials[0]=skin_library[skin]
+              bpy.context.view_layer.update()
+          # Material tuning on copies: preserve official texture connections.
+          # Fine pores are a Blender-only procedural preview, not claimed as baked mobile normals.
+          for stem,m in skin_library.items():
+              if not m.use_nodes: continue
+              nt=m.node_tree
+              b=next((n for n in nt.nodes if n.type=='BSDF_PRINCIPLED'),None)
+              if b is None: continue
+              if not b.inputs['Roughness'].is_linked: b.inputs['Roughness'].default_value=.52
+              if 'Specular IOR Level' in b.inputs and not b.inputs['Specular IOR Level'].is_linked:
+                  b.inputs['Specular IOR Level'].default_value=.28
+              if not b.inputs['Normal'].is_linked:
+                  noise=nt.nodes.new('ShaderNodeTexNoise');noise.inputs['Scale'].default_value=145
+                  noise.inputs['Detail'].default_value=2
+                  uvnode=nt.nodes.new('ShaderNodeTexCoord')
+                  nt.links.new(uvnode.outputs['UV'],noise.inputs['Vector'])
+                  bump=nt.nodes.new('ShaderNodeBump');bump.inputs['Strength'].default_value=.13
+                  bump.inputs['Distance'].default_value=.00035
+                  nt.links.new(noise.outputs['Fac'],bump.inputs['Height']);nt.links.new(bump.outputs['Normal'],b.inputs['Normal'])
+          # Save official texture inventory and preview choices for the next Godot integration.
+          look_report={'grooms':groom_report,'existing_groom':'short02','looks':looks,
+           'skins':{k:[n.image.name for n in m.node_tree.nodes if n.type=='TEX_IMAGE' and n.image] for k,m in skin_library.items() if m.use_nodes},
+           'license':'CC0 system assets','preview_only':'procedural pore bump; bake or replace before Godot export'}
+          (out/'groom-material-review.json').write_text(json.dumps(look_report,indent=2))
+          print('HORIZON_GROOM_LIBRARY',json.dumps(look_report))
           scene.cycles.use_denoising=True
           scene.cycles.samples=48
           scene.view_settings.exposure=-.45
-          scene.world.node_tree.nodes['Background'].inputs[1].default_value=.30
+          scene.world.node_tree.nodes['Background'].inputs[1].default_value=.18
           for light in bpy.data.lights: light.energy*=.70
           scene.render.resolution_x=800
           scene.render.resolution_y=800
@@ -472,6 +567,7 @@ jobs:
           positions={}
           for label,recipe in recipes.items():
               weights=apply_recipe(recipe)
+              select_look(label)
               ev=head.evaluated_get(bpy.context.evaluated_depsgraph_get())
               positions[label]=[v.co.copy() for v in ev.data.vertices]
               results[label]={'controls':recipe,'weights':weights}
@@ -491,6 +587,8 @@ jobs:
           (out/'sculpt-studies.json').write_text(json.dumps(audit,indent=2))
           print('HORIZON_SCULPT_STUDIES',json.dumps(audit))
           apply_recipe(recipes['02-powerhouse'])
+          select_look('02-powerhouse')
+          bpy.ops.file.pack_all()
           bpy.ops.wm.save_as_mainfile(filepath=str(out/'horizon-sculpt-studio.blend'))
           PY
           blender --background --python-exit-code 1 --python /tmp/mpfb_test.py
