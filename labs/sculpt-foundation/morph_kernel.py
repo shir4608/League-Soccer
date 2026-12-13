@@ -49,7 +49,7 @@ def target(vertices,channel):
         d[:,0]=(x-np.sign(x)*center)*band(y,.54,.65,.85,.99)*smooth(.025,.07,ax)*(1-smooth(.28,.36,ax))
     elif channel=='calf_volume':
         center=.21+.03*np.clip((.56-y)/.32,0,1)
-        d[:,0]=(x-np.sign(x)*center)*band(y,.24,.33,.43,.55)*smooth(.075,.13,ax)*(1-smooth(.30,.36,ax))
+        d[:,0]=(x-np.sign(x)*center)*band(y,.32,.38,.43,.55)*smooth(.075,.13,ax)*(1-smooth(.30,.36,ax))
     else: raise ValueError(channel)
     return d
 def deform(vertices,values=None,original=False):
