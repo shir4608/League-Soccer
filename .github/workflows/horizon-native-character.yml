@@ -15,7 +15,7 @@ jobs:
       - name: Install Blender
         run: |
           sudo apt-get update
-          sudo apt-get install -y blender
+          sudo apt-get install -y blender python3-numpy
       - name: Import original engine assets
         run: |
           mkdir -p native-character-review
@@ -210,6 +210,7 @@ jobs:
           rig.select_set(True)
           for ob in meshes:ob.select_set(True)
           bpy.context.view_layer.objects.active=rig
+          (out/'skinning-qa.json').write_text(json.dumps({'native_joint_order':names,'pose_formula_checks':qa,'max_error_m':max(q['max_error_m'] for q in qa)},indent=2))
           bpy.ops.wm.save_as_mainfile(filepath=str(out/'native-source.blend'))
           for track in rig.animation_data.nla_tracks:track.mute=False
           opts=dict(filepath=str(out/'native-source.glb'),export_format='GLB',use_selection=True,export_animations=True)
@@ -250,6 +251,7 @@ jobs:
           assert set(clips).issubset(exported_clips),'Missing original animation names in export'
           PY
           python3 -m py_compile /tmp/native_character.py
+          blender --background --python-exit-code 1 --python-expr "import numpy; import io_scene_gltf2.blender.exp.gltf2_blender_export; print('GLTF dependencies OK', numpy.__version__)"
           blender --background --python-exit-code 1 --python /tmp/native_character.py
       - name: Upload original model review
         if: always()
