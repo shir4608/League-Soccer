@@ -512,14 +512,39 @@ jobs:
               dst.hide_render=True;dst.hide_set(True)
           human.hide_render=True;human.hide_set(True)
           # Keep official texture variations as independent material data.
-          original_skin=head.data.materials[0].copy()
-          skin_library={'middleage_caucasian_male':original_skin}
+          # Keep every material and its textures alive across MPFB's material cleanup.
+          # A Python reference alone does not count as a Blender datablock user.
+          keeper_mesh=bpy.data.meshes.new('HorizonSkinLibraryKeeperMesh')
+          keeper=bpy.data.objects.new('HorizonSkinLibraryKeeper',keeper_mesh)
+          bpy.context.collection.objects.link(keeper)
+          keeper.hide_render=True;keeper.hide_set(True)
+          skin_library={}
+          def preserve_skin(stem,source):
+              m=source.copy()
+              m.name='HorizonSkin_'+stem
+              m.use_fake_user=True
+              if m.use_nodes:
+                  for node in m.node_tree.nodes:
+                      if node.type=='TEX_IMAGE' and node.image:
+                          # Retain an independent texture datablock so subsequent
+                          # MPFB skin imports cannot replace its source image.
+                          img=node.image.copy()
+                          img.name='HorizonSkinTex_'+stem+'_'+node.name
+                          img.use_fake_user=True
+                          if not img.packed_file and img.source=='FILE':
+                              img.pack()
+                          node.image=img
+              keeper_mesh.materials.append(m)
+              skin_library[stem]=m
+              return m
+          original_skin=preserve_skin('middleage_caucasian_male',head.data.materials[0])
+          head.data.materials[0]=original_skin
           for stem in ('young_caucasian_male2','young_african_male','young_asian_male'):
               p=locate(stem,'.mhmat')
               H.set_character_skin(str(p),human,skin_type='GAMEENGINE',material_instances=False)
-              m=human.data.materials[0].copy()
-              m.name='HorizonSkin_'+stem
-              skin_library[stem]=m
+              preserve_skin(stem,human.data.materials[0])
+              assert all(m.users>0 and bpy.data.materials.get(m.name)==m for m in skin_library.values()),stem
+              print('HORIZON_SKIN_RETAINED',stem,[(m.name,m.users) for m in skin_library.values()])
           looks={
            '00-neutral':('short02','middleage_caucasian_male'),
            '01-wonderkid':('short01','young_caucasian_male2'),
