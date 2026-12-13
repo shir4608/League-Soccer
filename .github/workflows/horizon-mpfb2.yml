@@ -1,4 +1,4 @@
-name: Horizon Face Builder - morph export
+name: Horizon Face Builder - extended morphs and eyes
 on:
   push:
     branches: [horizon-blender-lab]
@@ -139,6 +139,56 @@ jobs:
               if n not in selected:
                   selected[n]=p
                   controls.append({'region':'Nose','id':n,'label':n.replace('-',' ').title(),'negative':None,'positive':n,'min':0,'max':1})
+          # Curated bilateral controls from the actual v1 target inventory.
+          # Combine left/right target deltas into one slider; asymmetry remains separate.
+          def add_control(region, label, ident, negs, poss, folder):
+              names=[]
+              for direction, sources in [('decr',negs),('incr',poss)]:
+                  if not sources:
+                      names.append(None); continue
+                  files=inventory[folder]
+                  assert all(n in files for n in sources),(folder,sources)
+                  alias='horizon-'+ident+'-'+direction
+                  for n in sources:
+                      if human.data.shape_keys.key_blocks.get(n) is None:
+                          T.load_target(human,str(files[n]),weight=0.0)
+                      human.data.shape_keys.key_blocks[n].value=0.0
+                  keys=human.data.shape_keys.key_blocks
+                  dst=human.shape_key_add(name=alias,from_mix=False)
+                  basis=keys[0]
+                  for i in range(len(basis.data)):
+                      delta=Vector((0,0,0))
+                      for n in sources:
+                          k=keys[n]; delta+=k.data[i].co-k.relative_key.data[i].co
+                      dst.data[i].co=basis.data[i].co+delta
+                  dst.value=0
+                  selected[alias]=None
+                  names.append(alias)
+              controls.append({'region':region,'id':ident,'label':label,'negative':names[0],'positive':names[1],
+                               'min':-1 if names[0] else 0,'max':1 if names[1] else 0})
+          def pair(region,label,axis,folder,negative='decr',positive='incr'):
+              add_control(region,label,axis,['l-'+axis+'-'+negative,'r-'+axis+'-'+negative],
+                          ['l-'+axis+'-'+positive,'r-'+axis+'-'+positive],folder)
+          for label,axis in [('Cheekbones','cheek-bones'),('Cheek fullness','cheek-volume'),('Inner cheeks','cheek-inner')]:
+              pair('Cheeks',label,axis,'cheek')
+          pair('Eyes','Eye size','eye-scale','eyes')
+          pair('Eyes','Eye opening','eye-height1','eyes')
+          pair('Eyes','Lower eyelid','eye-height2','eyes')
+          pair('Eyes','Upper eyelid','eye-height3','eyes')
+          pair('Eyes','Eye spacing','eye-trans','eyes','in','out')
+          # Eye vertical placement uses a distinct ID.
+          add_control('Eyes','Eye height','eye-vertical',['l-eye-trans-down','r-eye-trans-down'],['l-eye-trans-up','r-eye-trans-up'],'eyes')
+          add_control('Brows','Brow height','brow-height',['eyebrows-trans-down'],['eyebrows-trans-up'],'eyebrows')
+          add_control('Brows','Brow angle','brow-angle',['eyebrows-angle-down'],['eyebrows-angle-up'],'eyebrows')
+          add_control('Brows','Brow depth','brow-depth',['eyebrows-trans-backward'],['eyebrows-trans-forward'],'eyebrows')
+          for label,axis in [('Ear size','ear-scale'),('Ear height','ear-scale-vert'),('Earlobe','ear-lobe'),('Ear projection','ear-wing')]:
+              pair('Ears',label,axis,'ears')
+          for i in (1,2,3):
+              add_control('Jaw','Jaw asymmetry '+str(i),'jaw-asym-'+str(i),['asym-jaw-'+str(i)+'-l'],['asym-jaw-'+str(i)+'-r'],'asym')
+          for group, count in [('eye',2),('nose',2),('mouth',1),('cheek',1)]:
+              for i in range(1,count+1):
+                  add_control('Asymmetry',group.title()+' '+str(i),'asym-'+group+'-'+str(i),
+                              ['asym-'+group+'-'+str(i)+'-l'],['asym-'+group+'-'+str(i)+'-r'],'asym')
           assert len(selected)>=12, f'Insufficient facial targets: {len(selected)}'
           for name,p in selected.items():
               if human.data.shape_keys.key_blocks.get(name) is None:
@@ -199,11 +249,60 @@ jobs:
               c['min']=-1 if c['negative'] else 0
               c['max']=1 if c['positive'] else 0
           controls=[c for c in controls if c['negative'] or c['positive']]
-          assert len({c['region'] for c in controls})>=4,'Too few facial regions'
+          assert len({c['region'] for c in controls})>=9,'Too few facial regions'
           defaults={n:v for n,v in applied if n in exported}
           for n,v in defaults.items(): head.data.shape_keys.key_blocks[n].value=v
+          # Create renderable eyes using the original MPFB eye helper bounds.
+          # All head morphs also carry eye placement deltas, preserving runtime alignment.
+          def eye_material(name,color,rough):
+              m=bpy.data.materials.new(name);m.use_nodes=True
+              b=m.node_tree.nodes.get('Principled BSDF')
+              b.inputs['Base Color'].default_value=(*color,1)
+              b.inputs['Roughness'].default_value=rough
+              return m
+          eye_mats=[eye_material('Sclera',(.76,.71,.64),.28),
+                    eye_material('Iris outer',(.055,.035,.018),.25),
+                    eye_material('Iris',(.14,.075,.028),.24),
+                    eye_material('Pupil',(.008,.006,.004),.20)]
+          eyes=[]
+          for side in ('l','r'):
+              group=human.vertex_groups.get('helper-'+side+'-eye')
+              assert group is not None, 'Missing MPFB eye helper '+side
+              vids=[v.index for v in human.data.vertices if any(g.group==group.index and g.weight>0 for g in v.groups)]
+              assert len(vids)>20,('Eye helper count',side,len(vids))
+              def bounds_center_radius(pts):
+                  lo=Vector(tuple(min(p[j] for p in pts) for j in range(3)))
+                  hi=Vector(tuple(max(p[j] for p in pts) for j in range(3)))
+                  return (lo+hi)*.5,(hi-lo).length/(2*math.sqrt(3))
+              center,radius=bounds_center_radius([base[i] for i in vids])
+              assert .004<radius<.05,(side,radius)
+              bpy.ops.mesh.primitive_uv_sphere_add(segments=48,ring_count=40,radius=radius)
+              eye=bpy.context.object;eye.name='HorizonEye_'+side
+              # Rotate polar axis towards face front (-Y); bake sphere geometry in human space.
+              from mathutils import Matrix
+              rot=Matrix.Rotation(math.pi/2,3,'X')
+              for v in eye.data.vertices: v.co=rot@v.co+center
+              eye.matrix_world=human.matrix_world.copy()
+              for m in eye_mats: eye.data.materials.append(m)
+              for p in eye.data.polygons:
+                  p.use_smooth=True
+                  normal=(p.center-center).normalized()
+                  forward=-normal.y
+                  p.material_index=3 if forward>.978 else 2 if forward>.910 else 1 if forward>.875 else 0
+              eye.shape_key_add(name='Basis')
+              for name in exported:
+                  k=keys[name];ref=k.relative_key
+                  changed=[base[i]+k.data[i].co-ref.data[i].co for i in vids]
+                  c2,r2=bounds_center_radius(changed)
+                  dst=eye.shape_key_add(name=name)
+                  for j,v in enumerate(eye.data.vertices):
+                      dst.data[j].co=c2+(v.co-center)*(r2/radius)
+                  dst.value=defaults.get(name,0)
+              eyes.append(eye)
+              print('HORIZON_EYE',side,len(vids),list(center),radius)
           bpy.ops.object.select_all(action='DESELECT')
           head.select_set(True);bpy.context.view_layer.objects.active=head
+          for eye in eyes: eye.select_set(True)
           glb=out/'horizon-face.glb'
           bpy.ops.export_scene.gltf(filepath=str(glb),export_format='GLB',use_selection=True,export_apply=False,export_morph=True,export_animations=False)
           # Inspect GLB JSON and verify every nonempty target survived the export.
@@ -215,10 +314,11 @@ jobs:
           gmesh=next(m for m in data['meshes'] if m.get('extras',{}).get('targetNames'))
           actual=gmesh['extras']['targetNames']
           assert set(actual)==set(exported),(actual,exported)
+          assert len(data['meshes'])==3, 'Expected head and two eyes'
           assert all(len(p.get('targets',[]))==len(actual) for p in gmesh['primitives'])
           manifest={'asset':'horizon-face.glb','stage':'unrigged face donor / provisional neck cut','vertices':len(ids),'polygons':len(source_faces),
                     'morph_count':len(actual),'morph_names':actual,'controls':controls,'default_weights':defaults,
-                    'glb_verified':True,'godot_import_verified':False}
+                    'glb_verified':True,'godot_import_verified':False,'eye_count':len(eyes)}
           (out/'face-controls.json').write_text(json.dumps(manifest,indent=2))
           print('HORIZON_FACE_EXPORT',json.dumps(manifest))
           # Isolate the exported head for review; the original donor .blend is already saved.
