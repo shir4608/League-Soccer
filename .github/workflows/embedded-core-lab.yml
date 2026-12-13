@@ -51,6 +51,9 @@ jobs:
           scons ANDROID_HOME= platform=android arch=arm64 target=template_debug android_api_level=28 -j 4 project/bin/libembedded_probe.so 2>&1 | tee build.log
           ls -lah project/bin
           test -f project/bin/libembedded_probe.so
+          # The Linux editor also imports the extension before Android export.
+          scons platform=linux arch=x86_64 target=template_debug -j 4 project/bin/libembedded_probe_linux.so 2>&1 | tee linux-build.log
+          test -f project/bin/libembedded_probe_linux.so
           readelf -h project/bin/libembedded_probe.so | tee extension-elf.txt
           readelf -d project/bin/libfootball_core.so | tee core-dependencies.txt
           readelf -lW project/bin/libfootball_core.so | tee core-segments.txt
@@ -68,7 +71,7 @@ jobs:
           cd labs/embedded-core
           godot=Godot_v4.6-stable_linux.x86_64
           "$godot" --headless --path project --editor --import --quit 2>&1 | tee import.log
-          "$godot" --headless --path project --export-debug Android "$PWD/Horizon-Embedded-Core-0.1.apk" 2>&1 | tee export.log
+          "$godot" --headless --verbose --path project --export-debug Android "$PWD/Horizon-Embedded-Core-0.1.apk" 2>&1 | tee export.log
           test -s Horizon-Embedded-Core-0.1.apk
           python3 - <<'PY'
           from zipfile import ZipFile

@@ -3,6 +3,7 @@ entry_symbol = "embedded_probe_init"
 compatibility_minimum = "4.3"
 reloadable = false
 [libraries]
+linux.x86_64 = "res://bin/libembedded_probe_linux.so"
 android.arm64 = "res://bin/libembedded_probe.so"
 [dependencies]
 android.arm64 = { "res://bin/libfootball_core.so": "" }
