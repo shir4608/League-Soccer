@@ -1,0 +1,134 @@
+name: Horizon Original Anatomy 0.5.6.1
+on:
+  push:
+    branches: [godot-bridge-lab]
+    paths:
+      - 'labs/original-anatomy/**'
+      - '.github/workflows/original-anatomy.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  package:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - name: Prepare source conversion
+        run: |
+          set -euxo pipefail
+          cd labs/original-anatomy/project
+          mkdir -p assets
+          python3 -m pip install --break-system-packages numpy pillow
+      - name: Convert original gallery assets
+        run: |
+          set -euxo pipefail
+          python3 labs/original-anatomy/convert_gallery.py data/media/objects/players labs/original-anatomy/project/assets/gallery | tee labs/original-anatomy/gallery.log
+      - name: Convert original fullbody
+        run: |
+          set -euxo pipefail
+          python3 labs/original-anatomy/convert_native_body.py data/media labs/original-anatomy/project/assets/original_body.glb | tee labs/original-anatomy/native-body.log
+          grep -F 'NATIVE_BODY_VALIDATION true' labs/original-anatomy/native-body.log
+          cp LICENSE labs/original-anatomy/project/assets/UPSTREAM-LICENSE.txt
+      - name: Install Godot
+        run: |
+          set -euxo pipefail
+          wget -q https://github.com/godotengine/godot-builds/releases/download/4.6-stable/Godot_v4.6-stable_linux.x86_64.zip -O /tmp/godot.zip
+          unzip -q /tmp/godot.zip -d /tmp/godot
+          chmod +x /tmp/godot/Godot_v4.6-stable_linux.x86_64
+          echo "/tmp/godot" >> "$GITHUB_PATH"
+      - name: Import and run structural smoke test
+        run: |
+          set -euxo pipefail
+          cd labs/original-anatomy/project
+          Godot_v4.6-stable_linux.x86_64 --headless --editor --import --path . --quit 2>&1 | tee ../import.log
+          Godot_v4.6-stable_linux.x86_64 --headless --path . --quit-after 120 -- --smoke 2>&1 | tee ../smoke.log
+          grep -F 'ORIGINAL_VALIDATION true' ../smoke.log
+          grep -F 'MOTION_VALIDATION true' ../smoke.log
+          grep -F 'GALLERY_VALIDATION true' ../smoke.log
+          if grep -E 'SCRIPT ERROR|Parse Error|ORIGINAL_VALIDATION FAILED|MOTION_VALIDATION FAILED|GALLERY_VALIDATION FAILED' ../import.log ../smoke.log; then exit 1; fi
+      - name: Render real studio screenshots with software OpenGL
+        run: |
+          set -euxo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y xvfb libgl1-mesa-dri
+          cd labs/original-anatomy/project
+          LIBGL_ALWAYS_SOFTWARE=1 timeout 120 xvfb-run -a -s "-screen 0 1280x720x24" Godot_v4.6-stable_linux.x86_64 --path . --resolution 1100x520 -- --capture 2>&1 | tee ../render.log
+          test -s ../foundry-rest.png
+          for i in 1 2 3; do
+            test -s "../foundry-style-$i-body.png"
+            test -s "../foundry-style-$i-face.png"
+          done
+          test -s ../foundry-motion.png
+          for i in 0 1 2 3 4 5; do test -s "../foundry-hair-$i.png"; done
+          if grep -E 'SCRIPT ERROR|Parse Error|Shader compilation failed|SHADER ERROR' ../render.log; then exit 1; fi
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: foundry-render-preview
+          path: labs/original-anatomy/foundry-*.png
+      - name: Package standalone Godot project
+        run: |
+          cd labs/original-anatomy/project
+          zip -qr ../Horizon-Original-Anatomy-0.5.6.1-Godot.zip . -x '.godot/*' '*.import'
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Horizon-Original-Anatomy-0.5.6.1-Godot
+          path: labs/original-anatomy/Horizon-Original-Anatomy-0.5.6.1-Godot.zip
+      - name: Create test art patch
+        run: |
+          cd labs/original-anatomy
+          python3 - <<'PY'
+          import json,zipfile
+          from pathlib import Path
+          styles=json.loads(Path('test_art_patch.json').read_text())
+          with zipfile.ZipFile('Horizon-Art-Patch-r1.zip','w',zipfile.ZIP_DEFLATED) as z:
+              z.writestr('patch.json',json.dumps(styles))
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Horizon-Art-Patch-r1
+          path: labs/original-anatomy/Horizon-Art-Patch-r1.zip
+      - name: Install Android export templates
+        run: |
+          set -euxo pipefail
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "platforms;android-35" "build-tools;35.0.1"
+          wget -q https://github.com/godotengine/godot-builds/releases/download/4.6-stable/Godot_v4.6-stable_export_templates.tpz -O /tmp/templates.zip
+          unzip -q /tmp/templates.zip -d /tmp/godot-templates
+          mkdir -p "$HOME/.local/share/godot/export_templates/4.6.stable"
+          cp /tmp/godot-templates/templates/android_debug.apk "$HOME/.local/share/godot/export_templates/4.6.stable/"
+          cp /tmp/godot-templates/templates/android_release.apk "$HOME/.local/share/godot/export_templates/4.6.stable/"
+          mkdir -p "$HOME/.android"
+          if [ ! -f "$HOME/.android/debug.keystore" ]; then keytool -genkeypair -keystore "$HOME/.android/debug.keystore" -storepass android -alias androiddebugkey -keypass android -keyalg RSA -keysize 2048 -validity 10000 -dname "CN=Android Debug,O=Android,C=US"; fi
+          mkdir -p "$HOME/.config/godot"
+          java_dir="$(dirname "$(dirname "$(readlink -f "$(command -v javac)")")")"
+          printf '[gd_resource type="EditorSettings" format=3]\n\n[resource]\nexport/android/android_sdk_path = "%s"\nexport/android/java_sdk_path = "%s"\nexport/android/debug_keystore = "%s"\n' "$ANDROID_HOME" "$java_dir" "$HOME/.android/debug.keystore" > "$HOME/.config/godot/editor_settings-4.6.tres"
+      - name: Export APK
+        run: |
+          set -euxo pipefail
+          export GODOT_ANDROID_KEYSTORE_DEBUG_PATH="$HOME/.android/debug.keystore"
+          export GODOT_ANDROID_KEYSTORE_DEBUG_USER=androiddebugkey
+          export GODOT_ANDROID_KEYSTORE_DEBUG_PASSWORD=android
+          cd labs/original-anatomy/project
+          Godot_v4.6-stable_linux.x86_64 --headless --editor --import --path . --quit 2>&1 | tee ../android-import.log
+          if grep -E 'SCRIPT ERROR|Parse Error' ../android-import.log; then exit 1; fi
+          Godot_v4.6-stable_linux.x86_64 --headless --verbose --path . --export-debug Android "$PWD/../Horizon-Original-Anatomy-0.5.6.1.apk" 2>&1 | tee ../export.log
+          test -s ../Horizon-Original-Anatomy-0.5.6.1.apk
+          "$ANDROID_HOME/build-tools/35.0.1/apksigner" verify --verbose ../Horizon-Original-Anatomy-0.5.6.1.apk
+          python3 - <<'PY'
+          from zipfile import ZipFile
+          with ZipFile("../Horizon-Original-Anatomy-0.5.6.1.apk") as z:
+              assert z.testzip() is None
+              assert any(n.startswith("lib/arm64-v8a/") for n in z.namelist())
+              assert "AndroidManifest.xml" in z.namelist()
+              print("APK archive verified")
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Horizon-Original-Anatomy-0.5.6.1-APK
+          path: labs/original-anatomy/Horizon-Original-Anatomy-0.5.6.1.apk
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: original-anatomy-diagnostics
+          path: labs/original-anatomy/*.log
