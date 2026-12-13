@@ -2,6 +2,7 @@ extends Control
 const MODEL = preload("res://assets/player_normalized.glb")
 const PREVIEW = preload("res://assets/player_preview.glb")
 const CLIPS = preload("res://assets/clips.glb")
+const PatchStore = preload("res://art_patch.gd")
 const KIT_COLORS = [Color("#168451"),Color("#214c8d"),Color("#a92c3d"),Color("#ddd9d1")]
 var stage: Node3D
 var actor: Node3D
@@ -21,7 +22,20 @@ var clip_index: int = -1
 var kit_index: int = 0
 var style_index: int = 0
 var angle: float = 0.0
-var spin: bool = true
+var spin: bool = false
+var patch_store=PatchStore.new()
+var art: Array = []
+var revision: int=0
+var art_meshes: Array[Dictionary]=[]
+var hair_materials: Array[StandardMaterial3D]=[]
+var hair_original: Array[Color]=[]
+var eye_materials: Array[StandardMaterial3D]=[]
+var eye_original: Array[Color]=[]
+var patch_panel: AcceptDialog
+var patch_path: LineEdit
+var patch_status: Label
+var file_picker: FileDialog
+var custom_kit: bool=false
 var close_up: bool = false
 var bounds: AABB
 var loaded_ok: bool = false
@@ -30,6 +44,7 @@ var skin_original: Array[Color] = []
 
 func _ready() -> void:
     layout_direction=Control.LAYOUT_DIRECTION_LTR
+    reload_art()
     var margin := MarginContainer.new()
     margin.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
     for side in ["left","right","top","bottom"]:
@@ -38,7 +53,7 @@ func _ready() -> void:
     var col := VBoxContainer.new()
     margin.add_child(col)
     var title := Label.new()
-    title.text="HORIZON / CHARACTER FOUNDRY 0.5.1"
+    title.text="HORIZON / ARTISTIC IDENTITY 0.5.2"
     title.add_theme_font_size_override("font_size",22)
     col.add_child(title)
     var viewport_box := SubViewportContainer.new()
@@ -95,7 +110,8 @@ func _ready() -> void:
     print("RIG RAW BOUNDS (diagnostic only) ",measure(model))
     prepare_materials(model)
     prepare_materials(preview)
-    set_kit(0)
+    collect_art_meshes(preview)
+    apply_style(0)
     if source_sk!=null and target_sk!=null:
         for i in range(target_sk.get_bone_count()):
             var j: int=source_sk.find_bone(target_sk.get_bone_name(i))
@@ -113,12 +129,19 @@ func _ready() -> void:
     col.add_child(info)
     var controls := HBoxContainer.new()
     col.add_child(controls)
-    add_button(controls,"ROTATE / HOLD",func(): spin=not spin)
+    add_button(controls,"A / NATURAL",func(): compare_style(0))
+    add_button(controls,"B / ATHLETIC",func(): compare_style(1))
+    add_button(controls,"C / SIGNATURE",func(): compare_style(2))
     add_button(controls,"FACE / FULL",func(): close_up=not close_up)
-    add_button(controls,"KIT COLOR",func(): set_kit((kit_index+1)%KIT_COLORS.size()))
-    add_button(controls,"ART LOOK",cycle_style)
-    clip_button=add_button(controls,"NEXT MOTION",next_motion)
-    add_button(controls,"REST",rest_pose)
+    var tools := HBoxContainer.new()
+    col.add_child(tools)
+    add_button(tools,"ROTATE / HOLD",func(): spin=not spin)
+    add_button(tools,"FRONT",func(): spin=false; angle=0.0; actor.rotation.y=0.0)
+    add_button(tools,"KIT COLOR",func(): custom_kit=true; set_kit((kit_index+1)%KIT_COLORS.size()))
+    clip_button=add_button(tools,"RIG TEST",next_motion)
+    add_button(tools,"REST",rest_pose)
+    add_button(tools,"PATCH MANAGER",show_patch)
+    setup_patch_dialog()
     loaded_ok=target_sk!=null and source_sk!=null and pairs.size()>=13 and not kit_materials.is_empty() and not clips.is_empty() and bounds.size.y>1.2 and bounds.size.y<2.5 and bounds.size.y>bounds.size.z
     if not loaded_ok:
         push_error("FOUNDRY VALIDATION FAILED: rig / kit / animations")
@@ -126,6 +149,10 @@ func _ready() -> void:
     refresh()
     update_camera()
     if "--smoke" in OS.get_cmdline_user_args():
+        for i in range(3):
+            compare_style(i)
+        compare_style(0)
+        print("ART_PRESETS_OK meshes=",art_meshes.size())
         next_motion()
     if "--capture" in OS.get_cmdline_user_args():
         spin=false
@@ -134,12 +161,20 @@ func _ready() -> void:
         await RenderingServer.frame_post_draw
         var out_dir: String=ProjectSettings.globalize_path("res://").path_join("..")
         get_viewport().get_texture().get_image().save_png(out_dir.path_join("foundry-rest.png"))
-        close_up=true
-        update_camera()
-        await get_tree().create_timer(0.5).timeout
-        await RenderingServer.frame_post_draw
-        get_viewport().get_texture().get_image().save_png(out_dir.path_join("foundry-face.png"))
+        for i in range(3):
+            compare_style(i)
+            close_up=false
+            update_camera()
+            await get_tree().create_timer(0.35).timeout
+            await RenderingServer.frame_post_draw
+            get_viewport().get_texture().get_image().save_png(out_dir.path_join("foundry-style-"+str(i+1)+"-body.png"))
+            close_up=true
+            update_camera()
+            await get_tree().create_timer(0.35).timeout
+            await RenderingServer.frame_post_draw
+            get_viewport().get_texture().get_image().save_png(out_dir.path_join("foundry-style-"+str(i+1)+"-face.png"))
         close_up=false
+        compare_style(0)
         next_motion()
         await get_tree().create_timer(0.5).timeout
         await RenderingServer.frame_post_draw
@@ -217,7 +252,13 @@ func prepare_materials(n: Node) -> void:
             elif key=="skin":
                 skin_materials.append(mat)
                 skin_original.append(mat.albedo_color)
+            elif key=="eye":
+                eye_materials.append(mat)
+                eye_original.append(mat.albedo_color)
             elif key in ["hair","brows","lashes"]:
+                if key=="hair":
+                    hair_materials.append(mat)
+                    hair_original.append(mat.albedo_color)
                 mat.transparency=BaseMaterial3D.TRANSPARENCY_ALPHA_SCISSOR
                 mat.alpha_scissor_threshold=0.25 if key=="hair" else 0.45
                 mat.cull_mode=BaseMaterial3D.CULL_DISABLED
@@ -227,7 +268,10 @@ func prepare_materials(n: Node) -> void:
 
 func set_kit(index: int) -> void:
     kit_index=index
-    var color: Color=KIT_COLORS[index]
+    var settings: Dictionary=art[style_index]
+    var color: Color=KIT_COLORS[index] if custom_kit else Color(settings.kit)
+    var trim:=Color(settings.trim)
+    var pattern: int=int(settings.pattern)
     var img := Image.create(256,256,false,Image.FORMAT_RGBA8)
     img.fill(Color("#927265"))
     for y in range(256):
@@ -241,19 +285,140 @@ func set_kit(index: int) -> void:
             base=Color("#927265")
         for x in range(256):
             var shade: float=0.97+0.03*cos(float(x)*PI/32.0) if v<0.397 else 1.0
-            img.set_pixel(x,y,base*Color(shade,shade,shade,1))
+            var c: Color=base*Color(shade,shade,shade,1)
+            if v<0.397:
+                if pattern==1 and (x<9 or x>246):
+                    c=trim
+                elif pattern==2:
+                    var diagonal: int=posmod(x+y*2,64)
+                    if diagonal<5:
+                        c=base.lerp(trim,0.22)
+                    if x<5 or x>250:
+                        c=trim
+            elif v>=0.397 and v<0.567 and pattern>0 and (x<5 or x>250):
+                c=trim
+            img.set_pixel(x,y,c)
     var tex := ImageTexture.create_from_image(img)
     for mat in kit_materials:
         mat.albedo_texture=tex
         mat.albedo_color=Color.WHITE
 
-func cycle_style() -> void:
-    style_index=(style_index+1)%2
-    for i in range(skin_materials.size()):
-        skin_materials[i].roughness=0.57 if style_index==0 else 0.82
-        skin_materials[i].albedo_color=skin_original[i] if style_index==0 else skin_original[i]*Color(1.0,0.96,0.92)
-        skin_materials[i].normal_enabled=style_index==0 and skin_materials[i].normal_texture!=null
+func reload_art() -> void:
+    var record: Dictionary=patch_store.current()
+    art=record.styles
+    revision=int(record.revision)
+
+func compare_style(index: int) -> void:
+    rest_pose()
+    spin=false
+    angle=0.0
+    actor.rotation.y=0.0
+    custom_kit=false
+    apply_style(index)
     refresh()
+
+func collect_art_meshes(n: Node) -> void:
+    if n is MeshInstance3D:
+        var m:=n as MeshInstance3D
+        if m.mesh is ArrayMesh:
+            var key: String=m.name.to_lower()
+            if "body" in key or "hair" in key or "eye" in key or "brow" in key or "lash" in key:
+                var materials: Array[Material]=[]
+                for i in range(m.mesh.get_surface_count()):
+                    materials.append(m.get_active_material(i))
+                art_meshes.append({"node":m,"mesh":m.mesh,"transform":actor.global_transform.affine_inverse()*m.global_transform,"materials":materials,"hair":"hair" in key})
+    for child in n.get_children():
+        collect_art_meshes(child)
+
+func apply_style(index: int) -> void:
+    style_index=index
+    var settings: Dictionary=art[index]
+    for i in range(skin_materials.size()):
+        skin_materials[i].roughness=float(settings.roughness)
+        skin_materials[i].albedo_color=skin_original[i]*Color(settings.skin)
+        skin_materials[i].normal_enabled=index!=2 and skin_materials[i].normal_texture!=null
+    for i in range(hair_materials.size()):
+        hair_materials[i].albedo_color=hair_original[i]*Color(settings.hair)
+        hair_materials[i].roughness=0.69+0.08*index
+    for i in range(eye_materials.size()):
+        eye_materials[i].albedo_color=eye_original[i]*Color(settings.eye)
+        eye_materials[i].roughness=0.15
+    # Subtle geometry studies on the baked rest mesh only.
+    # Never modify the animation skeleton or skin weights in this experiment.
+    for item in art_meshes:
+        var node: MeshInstance3D=item.node
+        var original: ArrayMesh=item.mesh
+        var basis_transform: Transform3D=item.transform
+        var inverse: Transform3D=basis_transform.affine_inverse()
+        if index==0 and float(settings.head_width)==1.0 and float(settings.jaw_width)==1.0 and float(settings.hair_top)==1.0 and float(settings.hair_side)==1.0:
+            node.mesh=original
+        else:
+            var mesh:=ArrayMesh.new()
+            for s in range(original.get_surface_count()):
+                var arrays: Array=original.surface_get_arrays(s)
+                var vertices: PackedVector3Array=arrays[Mesh.ARRAY_VERTEX]
+                var h: float=maxf(0.5,bounds.size.y)
+                for v in range(vertices.size()):
+                    var q: Vector3=basis_transform*vertices[v]
+                    var y: float=q.y/h
+                    var head: float=smoothstep(0.79,0.87,y)
+                    var jaw: float=smoothstep(0.81,0.87,y)*(1.0-smoothstep(0.89,0.94,y))
+                    q.x*=lerpf(1.0,float(settings.head_width),head)*lerpf(1.0,float(settings.jaw_width),jaw)
+                    if item.hair:
+                        var crown: float=smoothstep(0.91,1.0,y)
+                        q.y+=maxf(0.0,q.y-h*0.90)*(float(settings.hair_top)-1.0)
+                        q.x*=lerpf(float(settings.hair_side),1.0,crown)
+                    vertices[v]=inverse*q
+                arrays[Mesh.ARRAY_VERTEX]=vertices
+                mesh.add_surface_from_arrays(original.surface_get_primitive_type(s),arrays)
+                mesh.surface_set_material(s,original.surface_get_material(s))
+            node.mesh=mesh
+        for s in range(item.materials.size()):
+            node.set_surface_override_material(s,item.materials[s])
+    set_kit(kit_index)
+    refresh()
+
+func setup_patch_dialog() -> void:
+    patch_panel=AcceptDialog.new()
+    patch_panel.title="PATCH MANAGER / ART DATA"
+    patch_panel.ok_button_text="CLOSE"
+    add_child(patch_panel)
+    var content:=VBoxContainer.new()
+    patch_panel.add_child(content)
+    patch_status=Label.new()
+    patch_status.autowrap_mode=TextServer.AUTOWRAP_WORD_SMART
+    content.add_child(patch_status)
+    patch_path=LineEdit.new()
+    patch_path.placeholder_text="/storage/emulated/0/Download/patch.zip"
+    content.add_child(patch_path)
+    var row:=HBoxContainer.new()
+    content.add_child(row)
+    add_button(row,"SELECT ZIP",func(): file_picker.popup_centered_ratio(0.85))
+    add_button(row,"INSTALL",install_art_patch)
+    add_button(row,"ROLLBACK",rollback_art_patch)
+    file_picker=FileDialog.new()
+    file_picker.access=FileDialog.ACCESS_FILESYSTEM
+    file_picker.file_mode=FileDialog.FILE_MODE_OPEN_FILE
+    file_picker.add_filter("*.zip","Art patch ZIP")
+    file_picker.use_native_dialog=true
+    add_child(file_picker)
+    file_picker.file_selected.connect(func(path: String): patch_path.text=path)
+
+func show_patch() -> void:
+    patch_status.text="Running 0.5.2 / Art revision "+str(revision)+"\nArt-data ZIP only. Backup before install. No executable scripts."
+    patch_panel.popup_centered(Vector2i(650,220))
+
+func install_art_patch() -> void:
+    var result: String=patch_store.install(patch_path.text.strip_edges())
+    reload_art()
+    compare_style(style_index)
+    patch_status.text=result+" / Active revision "+str(revision)
+
+func rollback_art_patch() -> void:
+    var result: String=patch_store.rollback()
+    reload_art()
+    compare_style(style_index)
+    patch_status.text=result+" / Active revision "+str(revision)
 
 func next_motion() -> void:
     if clips.is_empty() or anim==null:
@@ -279,7 +444,7 @@ func rest_pose() -> void:
 func refresh() -> void:
     if info!=null:
         var motion: String="BAKED REST" if clip_index<0 else "EXPERIMENTAL RIG: "+clips[clip_index]
-        info.text="MAKEHUMAN BASE / %d mapped bones / %d clips / %s / %s" % [pairs.size(),clips.size(),motion,"NATURAL" if style_index==0 else "SOFT"]
+        info.text="MAKEHUMAN BASE / %d mapped bones / %d clips / %s / %s" % [pairs.size(),clips.size(),motion,str(art[style_index].name)+" / Art r"+str(revision)]
         if not loaded_ok:
             info.text+=" / CHECK IMPORT"
 

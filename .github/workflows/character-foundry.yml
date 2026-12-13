@@ -1,4 +1,4 @@
-name: Horizon Character Foundry 0.5.1
+name: Horizon Character Foundry 0.5.2
 on:
   push:
     branches: [godot-bridge-lab]
@@ -47,6 +47,7 @@ jobs:
           Godot_v4.6-stable_linux.x86_64 --headless --editor --import --path . --quit 2>&1 | tee ../import.log
           Godot_v4.6-stable_linux.x86_64 --headless --path . --quit-after 120 -- --smoke 2>&1 | tee ../smoke.log
           grep -F 'FOUNDRY_VALIDATION true' ../smoke.log
+          grep -F 'ART_PRESETS_OK' ../smoke.log
           if grep -E 'SCRIPT ERROR|Parse Error|FOUNDRY VALIDATION FAILED' ../import.log ../smoke.log; then exit 1; fi
       - name: Render real studio screenshots with software OpenGL
         run: |
@@ -56,7 +57,10 @@ jobs:
           cd labs/character-foundry/project
           LIBGL_ALWAYS_SOFTWARE=1 timeout 120 xvfb-run -a -s "-screen 0 1280x720x24" Godot_v4.6-stable_linux.x86_64 --path . --resolution 1100x520 -- --capture 2>&1 | tee ../render.log
           test -s ../foundry-rest.png
-          test -s ../foundry-face.png
+          for i in 1 2 3; do
+            test -s "../foundry-style-$i-body.png"
+            test -s "../foundry-style-$i-face.png"
+          done
           test -s ../foundry-motion.png
           python3 - <<'PY'
           from PIL import Image
@@ -78,11 +82,25 @@ jobs:
       - name: Package standalone Godot project
         run: |
           cd labs/character-foundry/project
-          zip -qr ../Horizon-Character-Foundry-0.5.1-Godot.zip . -x '.godot/*' '*.import'
+          zip -qr ../Horizon-Character-Foundry-0.5.2-Godot.zip . -x '.godot/*' '*.import'
       - uses: actions/upload-artifact@v4
         with:
-          name: Horizon-Character-Foundry-0.5.1-Godot
-          path: labs/character-foundry/Horizon-Character-Foundry-0.5.1-Godot.zip
+          name: Horizon-Character-Foundry-0.5.2-Godot
+          path: labs/character-foundry/Horizon-Character-Foundry-0.5.2-Godot.zip
+      - name: Create test art patch
+        run: |
+          cd labs/character-foundry
+          python3 - <<'PY'
+          import json,zipfile
+          from pathlib import Path
+          styles=json.loads(Path('test_art_patch.json').read_text())
+          with zipfile.ZipFile('Horizon-Art-Patch-r1.zip','w',zipfile.ZIP_DEFLATED) as z:
+              z.writestr('patch.json',json.dumps(styles))
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Horizon-Art-Patch-r1
+          path: labs/character-foundry/Horizon-Art-Patch-r1.zip
       - name: Install Android export templates
         run: |
           set -euxo pipefail
@@ -106,12 +124,12 @@ jobs:
           cd labs/character-foundry/project
           Godot_v4.6-stable_linux.x86_64 --headless --editor --import --path . --quit 2>&1 | tee ../android-import.log
           if grep -E 'SCRIPT ERROR|Parse Error' ../android-import.log; then exit 1; fi
-          Godot_v4.6-stable_linux.x86_64 --headless --verbose --path . --export-debug Android "$PWD/../Horizon-Character-Foundry-0.5.1.apk" 2>&1 | tee ../export.log
-          test -s ../Horizon-Character-Foundry-0.5.1.apk
-          "$ANDROID_HOME/build-tools/35.0.1/apksigner" verify --verbose ../Horizon-Character-Foundry-0.5.1.apk
+          Godot_v4.6-stable_linux.x86_64 --headless --verbose --path . --export-debug Android "$PWD/../Horizon-Character-Foundry-0.5.2.apk" 2>&1 | tee ../export.log
+          test -s ../Horizon-Character-Foundry-0.5.2.apk
+          "$ANDROID_HOME/build-tools/35.0.1/apksigner" verify --verbose ../Horizon-Character-Foundry-0.5.2.apk
           python3 - <<'PY'
           from zipfile import ZipFile
-          with ZipFile("../Horizon-Character-Foundry-0.5.1.apk") as z:
+          with ZipFile("../Horizon-Character-Foundry-0.5.2.apk") as z:
               assert z.testzip() is None
               assert any(n.startswith("lib/arm64-v8a/") for n in z.namelist())
               assert "AndroidManifest.xml" in z.namelist()
@@ -119,8 +137,8 @@ jobs:
           PY
       - uses: actions/upload-artifact@v4
         with:
-          name: Horizon-Character-Foundry-0.5.1-APK
-          path: labs/character-foundry/Horizon-Character-Foundry-0.5.1.apk
+          name: Horizon-Character-Foundry-0.5.2-APK
+          path: labs/character-foundry/Horizon-Character-Foundry-0.5.2.apk
       - uses: actions/upload-artifact@v4
         if: always()
         with:
