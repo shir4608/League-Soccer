@@ -1,0 +1,1 @@
+Standalone original gallery 0.5.6. Uses existing working animated clips model, imports original ASE hairstyles and textures. Hair alignment and surface UV compatibility require visual verification. No native engine or existing lab changes. Patch manager inherited for art data.

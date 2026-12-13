@@ -1,0 +1,144 @@
+name: Horizon Original Gallery 0.5.6
+on:
+  push:
+    branches: [godot-bridge-lab]
+    paths:
+      - 'labs/original-gallery/**'
+      - '.github/workflows/original-gallery.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  package:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - name: Fetch original animation model and license
+        run: |
+          set -euxo pipefail
+          cd labs/original-gallery/project
+          mkdir -p assets
+          base=https://raw.githubusercontent.com/andrewRowlinson/soccerviewer/11519e383f0d2688e1b61bb595245be27a8179a6
+          curl -fL --retry 3 "$base/match/assets/clips.glb" -o assets/clips.glb
+          test "$(git hash-object assets/clips.glb)" = 7b5c56487eed09f35b96c61bd131c889b0ad163d
+          curl -fL "$base/LICENSE" -o assets/UPSTREAM-LICENSE.txt
+          curl -fL "$base/THIRD_PARTY_NOTICES.md" -o assets/THIRD_PARTY_NOTICES.md
+          python3 -m pip install --break-system-packages numpy pillow
+      - name: Convert original gallery assets
+        run: |
+          set -euxo pipefail
+          python3 labs/original-gallery/convert_gallery.py data/media/objects/players labs/original-gallery/project/assets/gallery | tee labs/original-gallery/gallery.log
+      - name: Install Godot
+        run: |
+          set -euxo pipefail
+          wget -q https://github.com/godotengine/godot-builds/releases/download/4.6-stable/Godot_v4.6-stable_linux.x86_64.zip -O /tmp/godot.zip
+          unzip -q /tmp/godot.zip -d /tmp/godot
+          chmod +x /tmp/godot/Godot_v4.6-stable_linux.x86_64
+          echo "/tmp/godot" >> "$GITHUB_PATH"
+      - name: Import and run structural smoke test
+        run: |
+          set -euxo pipefail
+          cd labs/original-gallery/project
+          Godot_v4.6-stable_linux.x86_64 --headless --editor --import --path . --quit 2>&1 | tee ../import.log
+          Godot_v4.6-stable_linux.x86_64 --headless --path . --quit-after 120 -- --smoke 2>&1 | tee ../smoke.log
+          grep -F 'ORIGINAL_VALIDATION true' ../smoke.log
+          grep -F 'MOTION_VALIDATION true' ../smoke.log
+          grep -F 'GALLERY_VALIDATION true' ../smoke.log
+          if grep -E 'SCRIPT ERROR|Parse Error|ORIGINAL_VALIDATION FAILED|MOTION_VALIDATION FAILED|GALLERY_VALIDATION FAILED' ../import.log ../smoke.log; then exit 1; fi
+      - name: Render real studio screenshots with software OpenGL
+        run: |
+          set -euxo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y xvfb libgl1-mesa-dri
+          cd labs/original-gallery/project
+          LIBGL_ALWAYS_SOFTWARE=1 timeout 120 xvfb-run -a -s "-screen 0 1280x720x24" Godot_v4.6-stable_linux.x86_64 --path . --resolution 1100x520 -- --capture 2>&1 | tee ../render.log
+          test -s ../foundry-rest.png
+          for i in 1 2 3; do
+            test -s "../foundry-style-$i-body.png"
+            test -s "../foundry-style-$i-face.png"
+          done
+          test -s ../foundry-motion.png
+          for i in 0 1 2 3 4 5; do test -s "../foundry-hair-$i.png"; done
+          python3 - <<'PY'
+          from PIL import Image
+          import numpy as np
+          a=np.asarray(Image.open('../foundry-rest.png').convert('RGB')).astype(float)
+          h,w,_=a.shape
+          region=a[int(h*.12):int(h*.70),int(w*.30):int(w*.70)]
+          r,g,b=region.transpose(2,0,1)
+          green=((g>r*1.23)&(g>b*1.12)&(g>30)).sum()
+          print('STUDIO GREEN KIT PIXELS',green)
+          assert green>100, 'No green kit visible in central studio area'
+          PY
+          if grep -E 'SCRIPT ERROR|Parse Error|Shader compilation failed|SHADER ERROR' ../render.log; then exit 1; fi
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: foundry-render-preview
+          path: labs/original-gallery/foundry-*.png
+      - name: Package standalone Godot project
+        run: |
+          cd labs/original-gallery/project
+          zip -qr ../Horizon-Original-Gallery-0.5.6-Godot.zip . -x '.godot/*' '*.import'
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Horizon-Original-Gallery-0.5.6-Godot
+          path: labs/original-gallery/Horizon-Original-Gallery-0.5.6-Godot.zip
+      - name: Create test art patch
+        run: |
+          cd labs/original-gallery
+          python3 - <<'PY'
+          import json,zipfile
+          from pathlib import Path
+          styles=json.loads(Path('test_art_patch.json').read_text())
+          with zipfile.ZipFile('Horizon-Art-Patch-r1.zip','w',zipfile.ZIP_DEFLATED) as z:
+              z.writestr('patch.json',json.dumps(styles))
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Horizon-Art-Patch-r1
+          path: labs/original-gallery/Horizon-Art-Patch-r1.zip
+      - name: Install Android export templates
+        run: |
+          set -euxo pipefail
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "platforms;android-35" "build-tools;35.0.1"
+          wget -q https://github.com/godotengine/godot-builds/releases/download/4.6-stable/Godot_v4.6-stable_export_templates.tpz -O /tmp/templates.zip
+          unzip -q /tmp/templates.zip -d /tmp/godot-templates
+          mkdir -p "$HOME/.local/share/godot/export_templates/4.6.stable"
+          cp /tmp/godot-templates/templates/android_debug.apk "$HOME/.local/share/godot/export_templates/4.6.stable/"
+          cp /tmp/godot-templates/templates/android_release.apk "$HOME/.local/share/godot/export_templates/4.6.stable/"
+          mkdir -p "$HOME/.android"
+          if [ ! -f "$HOME/.android/debug.keystore" ]; then keytool -genkeypair -keystore "$HOME/.android/debug.keystore" -storepass android -alias androiddebugkey -keypass android -keyalg RSA -keysize 2048 -validity 10000 -dname "CN=Android Debug,O=Android,C=US"; fi
+          mkdir -p "$HOME/.config/godot"
+          java_dir="$(dirname "$(dirname "$(readlink -f "$(command -v javac)")")")"
+          printf '[gd_resource type="EditorSettings" format=3]\n\n[resource]\nexport/android/android_sdk_path = "%s"\nexport/android/java_sdk_path = "%s"\nexport/android/debug_keystore = "%s"\n' "$ANDROID_HOME" "$java_dir" "$HOME/.android/debug.keystore" > "$HOME/.config/godot/editor_settings-4.6.tres"
+      - name: Export APK
+        run: |
+          set -euxo pipefail
+          export GODOT_ANDROID_KEYSTORE_DEBUG_PATH="$HOME/.android/debug.keystore"
+          export GODOT_ANDROID_KEYSTORE_DEBUG_USER=androiddebugkey
+          export GODOT_ANDROID_KEYSTORE_DEBUG_PASSWORD=android
+          cd labs/original-gallery/project
+          Godot_v4.6-stable_linux.x86_64 --headless --editor --import --path . --quit 2>&1 | tee ../android-import.log
+          if grep -E 'SCRIPT ERROR|Parse Error' ../android-import.log; then exit 1; fi
+          Godot_v4.6-stable_linux.x86_64 --headless --verbose --path . --export-debug Android "$PWD/../Horizon-Original-Gallery-0.5.6.apk" 2>&1 | tee ../export.log
+          test -s ../Horizon-Original-Gallery-0.5.6.apk
+          "$ANDROID_HOME/build-tools/35.0.1/apksigner" verify --verbose ../Horizon-Original-Gallery-0.5.6.apk
+          python3 - <<'PY'
+          from zipfile import ZipFile
+          with ZipFile("../Horizon-Original-Gallery-0.5.6.apk") as z:
+              assert z.testzip() is None
+              assert any(n.startswith("lib/arm64-v8a/") for n in z.namelist())
+              assert "AndroidManifest.xml" in z.namelist()
+              print("APK archive verified")
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Horizon-Original-Gallery-0.5.6-APK
+          path: labs/original-gallery/Horizon-Original-Gallery-0.5.6.apk
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: original-gallery-diagnostics
+          path: labs/original-gallery/*.log

@@ -1,0 +1,49 @@
+{
+  "project": "horizon.original_gallery",
+  "base": "0.5.6",
+  "revision": 1,
+  "styles": [
+    {
+      "name": "01 / EMERALD R1",
+      "kit": "#328b63",
+      "skin": "#ffffff",
+      "hair": "#ffffff",
+      "eye": "#ffffff",
+      "roughness": 0.8,
+      "head_width": 1,
+      "jaw_width": 1,
+      "hair_top": 1,
+      "hair_side": 1,
+      "trim": "#dce9de",
+      "pattern": 0
+    },
+    {
+      "name": "02 / MIDNIGHT",
+      "kit": "#315f9a",
+      "skin": "#e9c9ab",
+      "hair": "#a3a0a0",
+      "eye": "#ffffff",
+      "roughness": 0.83,
+      "head_width": 1,
+      "jaw_width": 1,
+      "hair_top": 1,
+      "hair_side": 1,
+      "trim": "#d6e6f6",
+      "pattern": 0
+    },
+    {
+      "name": "03 / BURGUNDY",
+      "kit": "#873345",
+      "skin": "#b98f70",
+      "hair": "#cfb499",
+      "eye": "#ffffff",
+      "roughness": 0.77,
+      "head_width": 1,
+      "jaw_width": 1,
+      "hair_top": 1,
+      "hair_side": 1,
+      "trim": "#f4d6aa",
+      "pattern": 0
+    }
+  ]
+}
