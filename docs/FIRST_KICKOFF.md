@@ -1,0 +1,2 @@
+# First Kickoff 0.2
+v0.1 LOAD PASS confirmed on Android. Independent diagnostic APK; one in-process AI match attempt, no UDP, no SDL Java activity. Full original runtime assets retained for baseline. Reopen app for subsequent sessions. Global cwd, fatal native error termination, restart, background lifecycle and stop cleanup remain experimental. RSS, FPS and snapshot rate are diagnostics, not proof of compatibility. Original stable projects and v0.1 remain unchanged.
