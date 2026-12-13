@@ -1,4 +1,4 @@
-name: Horizon Face Builder - extended morphs and eyes
+name: Horizon Character Art - official CC0 assets
 on:
   push:
     branches: [horizon-blender-lab]
@@ -22,6 +22,11 @@ jobs:
           blender --version
           blender --background --online-mode --command extension sync
           blender --background --online-mode --command extension install --enable mpfb
+      - name: Download official MakeHuman CC0 system assets
+        run: |
+          mkdir -p /tmp/mh-system
+          curl -fL --retry 2 --connect-timeout 20 --max-time 240 https://files.makehumancommunity.org/asset_packs/makehuman_system_assets/makehuman_system_assets_cc0.zip -o /tmp/mh-system.zip
+          unzip -q /tmp/mh-system.zip -d /tmp/mh-system
       - name: Build and validate editable Horizon face
         run: |
           cat > /tmp/mpfb_test.py <<'PY'
@@ -300,9 +305,86 @@ jobs:
                   dst.value=defaults.get(name,0)
               eyes.append(eye)
               print('HORIZON_EYE',side,len(vids),list(center),radius)
+          # Official CC0 assets; keep the complete basemesh as the fitting source.
+          assetroot=Path('/tmp/mh-system')
+          def locate(stem,extension):
+              paths=sorted(assetroot.rglob(stem+extension))
+              assert paths, ('Missing official asset',stem,extension)
+              return paths[0]
+          skin_path=locate('middleage_caucasian_male','.mhmat')
+          H.set_character_skin(str(skin_path),human,skin_type='GAMEENGINE',material_instances=False)
+          assert len(human.data.materials)>0,'Skin import failed'
+          mesh.materials.clear()
+          mesh.materials.append(human.data.materials[0])
+          # Keep only genuine source textures, no replacement procedural hair cap.
+          accessories=[]
+          asset_records=[]
+          for stem,kind in [('short02','Hair'),('eyebrow002','Eyebrows'),('eyelashes01','Eyelashes')]:
+              p=locate(stem,'.mhclo')
+              obj=H.add_mhclo_asset(str(p),human,asset_type=kind,subdiv_levels=0,material_type='GAMEENGINE',set_up_rigging=False)
+              assert obj and obj.type=='MESH' and len(obj.data.vertices)>0
+              accessories.append(obj)
+              asset_records.append({'name':stem,'type':kind,'license':'CC0','author':'makehuman_system','source':'https://static.makehumancommunity.org/assets/assetpacks/makehuman_system_assets.html'})
+          # Evaluate the official fitter for every one of the 83 exported morphs.
+          # Record shapes in independent meshes so Blender parenting never leaks into GLB.
+          def snapshot(obj):
+              bpy.context.view_layer.update()
+              return [human.matrix_world.inverted() @ obj.matrix_world @ v.co for v in obj.data.vertices]
+          H.refit(human)
+          fitted=[]
+          for obj,rec in zip(accessories,asset_records):
+              dst=obj.copy()
+              dst.data=obj.data.copy()
+              bpy.context.collection.objects.link(dst)
+              dst.parent=None
+              dst.matrix_world=human.matrix_world.copy()
+              dst.name='Horizon'+rec['type']
+              dst.data.name=dst.name+'Mesh'
+              dst.modifiers.clear()
+              if dst.data.shape_keys: dst.shape_key_clear()
+              neutral=snapshot(obj)
+              for v,p in zip(dst.data.vertices,neutral): v.co=p
+              dst.data.update()
+              dst.shape_key_add(name='Basis')
+              fitted.append((obj,dst,neutral))
+          for name in exported:
+              keys[name].value=1
+              bpy.context.view_layer.update()
+              H.refit(human)
+              for src,dst,neutral in fitted:
+                  pts=snapshot(src)
+                  assert len(pts)==len(neutral)
+                  sk=dst.shape_key_add(name=name)
+                  for v,p in zip(sk.data,pts): v.co=p
+                  sk.value=0
+              keys[name].value=0
+          H.refit(human)
+          # Mature athletic reference, modest asymmetric details rather than perfect symmetry.
+          preset={'head-scale-horiz':.18,'head-scale-depth':.08,'head-scale-vert':-.10,
+                  'chin-width':.42,'chin-height':.14,'chin-bones':.30,
+                  'cheek-bones':.38,'cheek-volume':-.20,'eye-scale':-.12,'eye-height1':-.25,
+                  'brow-height':-.18,'nose-scale-depth':.18,'nose-scale-horiz':.12,
+                  'mouth-lowerlip-volume':-.20,'jaw-asym-1':.12,'asym-nose-1':-.12}
+          defaults={}
+          for c in controls:
+              val=preset.get(c['id'],0)
+              n=c['positive'] if val>0 else c['negative']
+              if n and val: defaults[n]=abs(val)
+          for obj in [head]+eyes+[d for _,d,_ in fitted]:
+              for k in list(obj.data.shape_keys.key_blocks)[1:]: k.value=defaults.get(k.name,0)
+          for src,dst,neutral in fitted:
+              src.hide_render=True
+              src.hide_set(True)
+              movement=max((k.data[i].co-neutral[i]).length for k in list(dst.data.shape_keys.key_blocks)[1:] for i in range(len(neutral)))
+              assert movement>1e-5, ('Asset fitting did not respond to morphs',dst.name)
+              print('HORIZON_OFFICIAL_ASSET',dst.name,len(neutral),movement)
+          asset_records.append({'name':skin_path.stem,'type':'Skin','license':'CC0','author':'makehuman_system','source':'https://static.makehumancommunity.org/assets/assetpacks/makehuman_system_assets.html'})
+          (out/'asset-credits.json').write_text(json.dumps(asset_records,indent=2))
+          bpy.ops.file.pack_all()
           bpy.ops.object.select_all(action='DESELECT')
           head.select_set(True);bpy.context.view_layer.objects.active=head
           for eye in eyes: eye.select_set(True)
+          for _,dst,_ in fitted: dst.select_set(True)
           glb=out/'horizon-face.glb'
           bpy.ops.export_scene.gltf(filepath=str(glb),export_format='GLB',use_selection=True,export_apply=False,export_morph=True,export_animations=False)
           # Inspect GLB JSON and verify every nonempty target survived the export.
@@ -314,11 +396,13 @@ jobs:
           gmesh=next(m for m in data['meshes'] if m.get('extras',{}).get('targetNames'))
           actual=gmesh['extras']['targetNames']
           assert set(actual)==set(exported),(actual,exported)
-          assert len(data['meshes'])==3, 'Expected head and two eyes'
+          assert len(data['meshes'])==6, 'Expected head, two eyes, hair, brows and lashes'
+          assert all(set(m.get('extras',{}).get('targetNames',[]))==set(exported) for m in data['meshes']), 'Missing accessory morphs'
+          assert data.get('images'), 'Official textures not exported'
           assert all(len(p.get('targets',[]))==len(actual) for p in gmesh['primitives'])
           manifest={'asset':'horizon-face.glb','stage':'unrigged face donor / provisional neck cut','vertices':len(ids),'polygons':len(source_faces),
                     'morph_count':len(actual),'morph_names':actual,'controls':controls,'default_weights':defaults,
-                    'glb_verified':True,'godot_import_verified':False,'eye_count':len(eyes)}
+                    'glb_verified':True,'godot_import_verified':False,'eye_count':len(eyes),'official_assets':asset_records,'reference_preset':preset}
           (out/'face-controls.json').write_text(json.dumps(manifest,indent=2))
           print('HORIZON_FACE_EXPORT',json.dumps(manifest))
           # Isolate the exported head for review; the original donor .blend is already saved.
