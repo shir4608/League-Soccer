@@ -1,0 +1,257 @@
+name: Horizon Native Character - Source Baseline
+on:
+  push:
+    branches: [horizon-blender-lab]
+    paths: ['.github/workflows/horizon-native-character.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  native:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Blender
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y blender
+      - name: Import original engine assets
+        run: |
+          mkdir -p native-character-review
+          cat >/tmp/native_character.py <<'PY'
+          import bpy, re, json, math, hashlib, struct
+          import xml.etree.ElementTree as ET
+          from pathlib import Path
+          from mathutils import Vector, Quaternion
+          root=Path.cwd()
+          media=root/'data/media'
+          out=root/'native-character-review'
+          player=media/'objects/players'
+          ase=player/'models/fullbody.ase'
+          source=ase.read_text()
+          bpy.ops.wm.read_factory_settings(use_empty=True)
+          nodes=[]
+          def walk(el,parent=None):
+              name=el.findtext('name').strip()
+              pos=Vector(map(float,el.findtext('position').split(',')))
+              nodes.append((name,parent,pos))
+              for child in el.findall('node'): walk(child,name)
+          for el in ET.parse(player/'player.object').getroot().findall('node'): walk(el)
+          names=[n for n,p,v in nodes]
+          assert len(names)==13 and len(set(names))==13
+          def read_anim(path):
+              tracks={}
+              for line in path.read_text().splitlines():
+                  line=line.strip()
+                  if not line or line.startswith('<'): break
+                  fields=line.split(',')
+                  name=fields[0]; step=4 if name=='player' else 5
+                  assert (len(fields)-1)%step==0, (path,name)
+                  keys=[]
+                  for i in range(1,len(fields),step):
+                      t=int(fields[i]); a=list(map(float,fields[i+1:i+step]))
+                      val=Vector(a) if name=='player' else Quaternion((a[3],a[0],a[1],a[2])).normalized()
+                      keys.append((t,val))
+                  tracks[name]=keys
+              assert set(tracks)==set(names)|{'player'},(path,set(tracks))
+              return tracks
+          def at(keys,t):
+              if t<=keys[0][0]: return keys[0][1].copy()
+              for (a,x),(b,y) in zip(keys,keys[1:]):
+                  if t<=b:
+                      f=(t-a)/(b-a)
+                      if isinstance(x,Quaternion):
+                          y=y.copy()
+                          if x.dot(y)<0:y.negate()
+                          return Quaternion(tuple((1-f)*u+f*v for u,v in zip(x,y))).normalized()
+                      return x.lerp(y,f)
+              return keys[-1][1].copy()
+          def transforms(tracks,t):
+              rot={};pos={}
+              rootpos=at(tracks['player'],t)
+              for name,parent,local in nodes:
+                  q=at(tracks[name],t)
+                  pos[name]=pos[parent]+rot[parent]@local if parent else rootpos+local
+                  rot[name]=rot[parent]@q if parent else q
+              return pos,rot
+          base=read_anim(media/'animations/base.anim.util')
+          straight=read_anim(media/'animations/straight.anim.util')
+          bp,bq=transforms(base,0);sp,sq=transforms(straight,0)
+          assert all(abs(q.w)>0.99999 for q in sq.values())
+          # ASE geometry vertices are already in engine/world coordinates.
+          # Decode the original three influence channels as HumanoidBase does.
+          def indexed(pattern,chunk,convert):
+              return {int(m[0]):convert(m[1:]) for m in re.findall(pattern,chunk,re.M)}
+          chunks=re.split(r'^\*GEOMOBJECT\s*\{',source,flags=re.M)[1:]
+          parts=[];color_by_pos={};conflicts=0
+          for ch in chunks:
+              name=re.search(r'^\s*\*NODE_NAME\s+"([^"]+)"',ch,re.M).group(1)
+              verts=indexed(r'^\s*\*MESH_VERTEX\s+(\d+)\s+(\S+)\s+(\S+)\s+(\S+)',ch,lambda a:tuple(map(float,a)))
+              faces=indexed(r'^\s*\*MESH_FACE\s+(\d+):\s+A:\s*(\d+)\s+B:\s*(\d+)\s+C:\s*(\d+)',ch,lambda a:tuple(map(int,a)))
+              cols=indexed(r'^\s*\*MESH_VERTCOL\s+(\d+)\s+(\S+)\s+(\S+)\s+(\S+)',ch,lambda a:tuple(round(float(x)*255) for x in a))
+              cf=indexed(r'^\s*\*MESH_CFACE\s+(\d+)\s+(\d+)\s+(\d+)\s+(\d+)',ch,lambda a:tuple(map(int,a)))
+              uv=indexed(r'^\s*\*MESH_TVERT\s+(\d+)\s+(\S+)\s+(\S+)\s+(\S+)',ch,lambda a:tuple(map(float,a[:2])))
+              tf=indexed(r'^\s*\*MESH_TFACE\s+(\d+)\s+(\d+)\s+(\d+)\s+(\d+)',ch,lambda a:tuple(map(int,a)))
+              mid=int(re.search(r'^\s*\*MATERIAL_REF\s+(\d+)',ch,re.M).group(1))
+              assert set(faces)==set(cf)==set(tf)
+              for i,f in faces.items():
+                  for vi,ci in zip(f,cf[i]):
+                      p=verts[vi];c=cols[ci]
+                      if p in color_by_pos and color_by_pos[p]!=c:conflicts+=1
+                      color_by_pos[p]=c
+              parts.append((name,verts,faces,uv,tf,mid))
+          def weights(p):
+              c=color_by_pos[p];w={}
+              for v in c:
+                  j=v//10;a=(v-j*10)/9
+                  if a>0.01:
+                      assert 0<=j<len(names)
+                      w[names[j]]=w.get(names[j],0)+a
+              total=sum(w.values());assert total>0
+              return {n:a/total for n,a in w.items()}
+          # Reproduce the engine's base-to-straight preprocessing before posing.
+          def straighten(p,w):
+              p=Vector(p)
+              return sum((a*(bq[n].inverted()@(p-bp[n])+sp[n]) for n,a in w.items()),Vector())
+          rig_data=bpy.data.armatures.new('League-Soccer original 13 joints')
+          rig=bpy.data.objects.new('League-Soccer native rig',rig_data)
+          bpy.context.collection.objects.link(rig);bpy.context.view_layer.objects.active=rig
+          rig.select_set(True);bpy.ops.object.mode_set(mode='EDIT')
+          for n,parent,p in nodes:
+              bone=rig_data.edit_bones.new(n)
+              bone.head=sp[n];bone.tail=sp[n]+Vector((0,.09,0))
+              if parent:bone.parent=rig_data.edit_bones[parent]
+              bone.use_connect=False
+          bpy.ops.object.mode_set(mode='OBJECT')
+          # All rest bone axes are identity: native local quaternions can be applied directly.
+          assert all(abs(b.matrix_local.to_quaternion().w)>.99999 for b in rig_data.bones)
+          def material(mid):
+              m=bpy.data.materials.new('Original material '+str(mid));m.use_nodes=True
+              p=m.node_tree.nodes.get('Principled BSDF')
+              p.inputs['Roughness'].default_value=.82
+              textures={2:'shoe.jpg',3:'skin01.png',4:'shoe_sole.jpg',5:'kit_template.png',6:'skin01.png',7:'skin01.png'}
+              # Determine actual diffuse texture from ASE material name instead of guessing slots.
+              blocks=re.split(r'^\s*\*MATERIAL\s+\d+\s*\{',source.split('*GEOMOBJECT')[0],flags=re.M)[1:]
+              block=blocks[mid] if mid<len(blocks) else ''
+              label=re.search(r'\*MATERIAL_NAME\s+"([^"]+)"',block)
+              if label:m.name=label.group(1)
+              bmap=re.search(r'\*MAP_DIFFUSE\s*\{[\s\S]*?\*BITMAP\s+"([^"]+)"',block)
+              filename=Path(bmap.group(1)).name if bmap else textures.get(mid,'')
+              if filename=='skin.jpg':filename='skin01.png'
+              texpath=player/'textures'/filename
+              if filename and texpath.is_file():
+                  im=bpy.data.images.load(str(texpath),check_existing=True);im.pack()
+                  t=m.node_tree.nodes.new('ShaderNodeTexImage');t.image=im
+                  m.node_tree.links.new(t.outputs['Color'],p.inputs['Base Color'])
+              else:p.inputs['Base Color'].default_value=(.38,.38,.38,1)
+              return m
+          mats={i:material(i) for i in sorted({p[-1] for p in parts})}
+          meshes=[];checks=[]
+          for name,verts,faces,uv,tf,mid in parts:
+              ids=sorted(verts);lookup={v:i for i,v in enumerate(ids)}
+              ws=[weights(verts[i]) for i in ids];rest=[straighten(verts[i],w) for i,w in zip(ids,ws)]
+              fids=sorted(faces)
+              data=bpy.data.meshes.new(name);data.from_pydata(rest,[],[[lookup[v] for v in faces[i]] for i in fids]);data.update()
+              ob=bpy.data.objects.new(name,data);bpy.context.collection.objects.link(ob)
+              ob.parent=rig;data.materials.append(mats[mid])
+              layer=data.uv_layers.new(name='Original UV')
+              for poly,fi in zip(data.polygons,fids):
+                  poly.use_smooth=True
+                  for loop,ti in zip(poly.loop_indices,tf[fi]):layer.data[loop].uv=uv[ti]
+              groups={n:ob.vertex_groups.new(name=n) for n in names}
+              for k,w in enumerate(ws):
+                  for n,a in w.items():groups[n].add([k],a,'REPLACE')
+              mod=ob.modifiers.new('Original engine weights','ARMATURE');mod.object=rig
+              meshes.append(ob);checks.append((ob,rest,ws))
+          scene=bpy.context.scene;scene.render.fps=100
+          clips=['movement/idle/000_idlelevel1','ballcontrol/walk/000','movement/sprint/000_idlelevel1','pass/idle/000','shot/idle/020']
+          actions=[];qa=[]
+          rig.animation_data_create()
+          def set_pose(tracks,t):
+              rig.location=at(tracks['player'],t)
+              for n in names:
+                  p=rig.pose.bones[n];p.rotation_mode='QUATERNION';p.rotation_quaternion=at(tracks[n],t)
+              bpy.context.view_layer.update()
+          # Numerically compare Blender's skinning with the engine formula
+          # after the base-to-straight conversion, at actual source poses.
+          for clip in clips:
+              track=read_anim(media/'animations'/(clip+'.anim'))
+              last=max(k[-1][0] for k in track.values())
+              for t in sorted({0,last//2,last}):
+                  set_pose(track,t);pp,pq=transforms(track,t)
+                  dg=bpy.context.evaluated_depsgraph_get();maxerr=0
+                  for ob,rest,ws in checks:
+                      evaluated=ob.evaluated_get(dg)
+                      mesh=evaluated.to_mesh()
+                      for v,rv,w in zip(mesh.vertices,rest,ws):
+                          expected=sum((a*(pq[n]@(rv-sp[n])+pp[n]) for n,a in w.items()),Vector())
+                          actual=evaluated.matrix_world@v.co
+                          maxerr=max(maxerr,(actual-expected).length)
+                      evaluated.to_mesh_clear()
+                  qa.append({'clip':clip,'frame':t,'max_error_m':maxerr})
+                  assert maxerr<.0001,(clip,t,maxerr)
+              action=bpy.data.actions.new(clip)
+              rig.animation_data.action=action
+              for t in range(last+1):
+                  set_pose(track,t)
+                  rig.keyframe_insert(data_path='location',frame=t+1,group='player')
+                  for n in names:rig.pose.bones[n].keyframe_insert(data_path='rotation_quaternion',frame=t+1,group=n)
+              actions.append(action)
+              rig.animation_data.action=None
+          for a in actions:
+              track=rig.animation_data.nla_tracks.new();track.name=a.name
+              track.strips.new(a.name,1,a);track.mute=True
+          set_pose(straight,0)
+          bpy.ops.object.select_all(action='DESELECT')
+          rig.select_set(True)
+          for ob in meshes:ob.select_set(True)
+          bpy.context.view_layer.objects.active=rig
+          bpy.ops.wm.save_as_mainfile(filepath=str(out/'native-source.blend'))
+          for track in rig.animation_data.nla_tracks:track.mute=False
+          opts=dict(filepath=str(out/'native-source.glb'),export_format='GLB',use_selection=True,export_animations=True)
+          props=bpy.ops.export_scene.gltf.get_rna_type().properties
+          if 'export_animation_mode' in props:opts['export_animation_mode']='NLA_TRACKS'
+          bpy.ops.export_scene.gltf(**opts)
+          for track in rig.animation_data.nla_tracks:track.mute=True
+          raw=(out/'native-source.glb').read_bytes()
+          n=struct.unpack_from('<I',raw,12)[0];j=json.loads(raw[20:20+n])
+          exported_names=sorted({j['nodes'][i]['name'] for s in j.get('skins',[]) for i in s['joints']})
+          exported_clips=[a.get('name') for a in j.get('animations',[])]
+          report={'native_joint_order':names,'root_motion_node':'player','source_mesh_parts':len(parts),'source_unique_positions':len(color_by_pos),'conflicting_color_corners':conflicts,'color_conflict_policy':'last encountered position color; needs comparison to exact engine map construction','source_sha256':hashlib.sha256(ase.read_bytes()).hexdigest(),'exported_joint_names':exported_names,'exported_animation_names':exported_clips,'pose_formula_checks':qa,'limitations':['No artistic remodel yet','Original 13 driven joints, root motion on armature object','Five representative clips, not full animation library','Numeric checks compare recreated source formula, not live-engine frame capture','Original diffuse textures; normal maps and hairstyle not yet imported']}
+          (out/'report.json').write_text(json.dumps(report,indent=2))
+          print(json.dumps(report,indent=2))
+          # Render original geometry and an actual idle / sprint pose for review.
+          scene.render.engine='CYCLES';scene.cycles.device='CPU';scene.cycles.samples=48;scene.cycles.use_denoising=False
+          scene.render.resolution_x=760;scene.render.resolution_y=960;scene.render.resolution_percentage=100
+          scene.world=bpy.data.worlds.new('Studio');scene.world.use_nodes=True
+          scene.world.node_tree.nodes['Background'].inputs[0].default_value=(.16,.16,.16,1)
+          scene.world.node_tree.nodes['Background'].inputs[1].default_value=.5
+          def aim(o,p):o.rotation_euler=(p-o.location).to_track_quat('-Z','Y').to_euler()
+          center=Vector((0,0,.92))
+          for name,loc,power,size in [('Key',(-2,-3,3),400,2),('Fill',(2,-2,2),160,2.5),('Rim',(1,2,3),240,1.6)]:
+              d=bpy.data.lights.new(name,'AREA');d.energy=power;d.size=size
+              o=bpy.data.objects.new(name,d);scene.collection.objects.link(o);o.location=loc;aim(o,center)
+          cam=bpy.data.objects.new('Review',bpy.data.cameras.new('Review'));scene.collection.objects.link(cam);scene.camera=cam;cam.data.type='ORTHO'
+          def render(name,angle,target=center,scale=2.25):
+              t=math.radians(angle);cam.location=target+Vector((math.sin(t)*4,-math.cos(t)*4,.10));aim(cam,target);cam.data.ortho_scale=scale
+              scene.render.filepath=str(out/(name+'.png'));bpy.ops.render.render(write_still=True)
+          set_pose(straight,0)
+          for angle in (0,45,90,180):render(f'straight-{angle:03d}',angle)
+          for clip in (clips[0],clips[2],clips[4]):
+              tr=read_anim(media/'animations'/(clip+'.anim'))
+              t=max(k[-1][0] for k in tr.values())//2
+              set_pose(tr,t)
+              render(clip.split('/')[0]+'-'+clip.split('/')[1],35,center+rig.location)
+          assert set(names).issubset(exported_names),'Missing original joints in export'
+          assert set(clips).issubset(exported_clips),'Missing original animation names in export'
+          PY
+          blender --background --python-exit-code 1 --python /tmp/native_character.py
+      - name: Upload original model review
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: horizon-native-character-review
+          path: native-character-review/
+          if-no-files-found: warn
+          retention-days: 7
