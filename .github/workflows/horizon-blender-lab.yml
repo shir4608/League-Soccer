@@ -1,0 +1,127 @@
+name: Horizon Blender Art Lab
+on:
+  push:
+    branches: [horizon-blender-lab]
+    paths:
+      - '.github/workflows/horizon-blender-lab.yml'
+      - 'horizon_art_lab/**'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  baseline:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Blender
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y blender
+          blender --version
+      - name: Prepare art lab
+        run: |
+          mkdir -p horizon_art_lab/output
+          blender --version > horizon_art_lab/output/blender-version.txt
+          git ls-files | grep -Ei '\.(glb|gltf|blend|fbx|ase|anim)$' > horizon_art_lab/output/asset-inventory.txt || true
+      - name: Render and test model
+        run: |
+          cat > /tmp/horizon_baseline.py <<'PY'
+          import bpy, json, math, os, hashlib, struct
+          from pathlib import Path
+          from mathutils import Vector
+          root=Path.cwd()
+          out=root/'horizon_art_lab/output'
+          source=root/'horizon_art_lab/input/sculpt_body.glb'
+          candidates=[p for p in root.rglob('sculpt_body.glb') if 'output' not in p.parts and '.git' not in p.parts]
+          if not source.exists() and len(candidates)==1:
+              source=candidates[0]
+          bpy.ops.wm.read_factory_settings(use_empty=True)
+          report={'blender':bpy.app.version_string,'source':str(source.relative_to(root))}
+          def glb_json(path):
+              with path.open('rb') as f:
+                  magic, version, total=struct.unpack('<III',f.read(12))
+                  size, kind=struct.unpack('<II',f.read(8))
+                  assert magic==0x46546c67 and version==2 and kind==0x4e4f534a
+                  return json.loads(f.read(size))
+          def summary(j):
+              return {'joints':[len(s.get('joints',[])) for s in j.get('skins',[])],
+                      'animations':[a.get('name','') for a in j.get('animations',[])],
+                      'meshes':len(j.get('meshes',[]))}
+          if source.exists():
+              report['mode']='character baseline'
+              report['sha256']=hashlib.sha256(source.read_bytes()).hexdigest()
+              report['source_structure']=summary(glb_json(source))
+              bpy.ops.import_scene.gltf(filepath=str(source))
+              meshes=[o for o in bpy.context.scene.objects if o.type=='MESH']
+              rigs=[o for o in bpy.context.scene.objects if o.type=='ARMATURE']
+              assert meshes and rigs, 'Expected skinned character'
+              report['armatures']=[{'name':o.name,'bones':[b.name for b in o.data.bones]} for o in rigs]
+              report['actions']=[a.name for a in bpy.data.actions]
+              report['mesh_stats']=[{'name':o.name,'vertices':len(o.data.vertices),'polygons':len(o.data.polygons),'materials':[m.name for m in o.data.materials if m]} for o in meshes]
+              bpy.ops.wm.save_as_mainfile(filepath=str(out/'baseline.blend'))
+              bpy.ops.export_scene.gltf(filepath=str(out/'diagnostic-roundtrip.glb'),export_format='GLB',export_animations=True)
+              report['roundtrip_structure']=summary(glb_json(out/'diagnostic-roundtrip.glb'))
+              report['roundtrip_joint_counts_match']=report['source_structure']['joints']==report['roundtrip_structure']['joints']
+              report['roundtrip_animation_count_match']=len(report['source_structure']['animations'])==len(report['roundtrip_structure']['animations'])
+          else:
+              report['mode']='environment smoke only - exact character missing'
+              report['required_input']='horizon_art_lab/input/sculpt_body.glb'
+              bpy.ops.mesh.primitive_uv_sphere_add()
+              meshes=[bpy.context.object]
+          bpy.context.view_layer.update()
+          points=[o.matrix_world @ Vector(v) for o in meshes for v in o.bound_box]
+          lo=Vector(tuple(min(p[i] for p in points) for i in range(3)))
+          hi=Vector(tuple(max(p[i] for p in points) for i in range(3)))
+          center=(lo+hi)*0.5
+          size=max(hi-lo)
+          scene=bpy.context.scene
+          scene.render.engine='CYCLES'
+          scene.cycles.device='CPU'
+          scene.cycles.samples=24
+          scene.cycles.use_denoising=True
+          scene.render.resolution_x=720
+          scene.render.resolution_y=960
+          scene.render.resolution_percentage=100
+          scene.render.image_settings.file_format='PNG'
+          scene.world=bpy.data.worlds.new('Neutral studio')
+          scene.world.use_nodes=True
+          scene.world.node_tree.nodes['Background'].inputs[0].default_value=(0.18,0.18,0.18,1)
+          scene.world.node_tree.nodes['Background'].inputs[1].default_value=0.35
+          def aim(obj,target):
+              obj.rotation_euler=(target-obj.location).to_track_quat('-Z','Y').to_euler()
+          def area(name,offset,energy,scale):
+              data=bpy.data.lights.new(name,'AREA')
+              data.energy=energy*size**2
+              data.shape='DISK'
+              data.size=size*scale
+              obj=bpy.data.objects.new(name,data)
+              scene.collection.objects.link(obj)
+              obj.location=center+Vector(offset)*size
+              aim(obj,center)
+          area('Key',(-1.4,-2.0,1.7),250,1.25)
+          area('Fill',(1.7,-1.0,0.8),110,1.5)
+          area('Rim',(0.2,1.5,1.7),190,1.0)
+          cam=bpy.data.objects.new('QA camera',bpy.data.cameras.new('QA camera'))
+          scene.collection.objects.link(cam)
+          scene.camera=cam
+          cam.data.type='ORTHO'
+          cam.data.ortho_scale=size*1.12
+          for angle in (0,90,180,270):
+              a=math.radians(angle)
+              cam.location=center+Vector((math.sin(a)*3,-math.cos(a)*3,0.16))*size
+              aim(cam,center)
+              scene.render.filepath=str(out/f'baseline-{angle:03d}.png')
+              bpy.ops.render.render(write_still=True)
+          (out/'report.json').write_text(json.dumps(report,indent=2))
+          print(json.dumps(report,indent=2))
+          PY
+          blender --background --python-exit-code 1 --python /tmp/horizon_baseline.py
+      - name: Upload review assets
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: horizon-blender-baseline
+          path: horizon_art_lab/output/
+          if-no-files-found: error
+          retention-days: 7
