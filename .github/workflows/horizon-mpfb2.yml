@@ -1,4 +1,4 @@
-name: Horizon MPFB2 API test
+name: Horizon Face Builder - morph export
 on:
   push:
     branches: [horizon-blender-lab]
@@ -22,7 +22,7 @@ jobs:
           blender --version
           blender --background --online-mode --command extension sync
           blender --background --online-mode --command extension install --enable mpfb
-      - name: Run documented human and morph API
+      - name: Build and validate editable Horizon face
         run: |
           cat > /tmp/mpfb_test.py <<'PY'
           import bpy, sys, importlib, os, json, math
@@ -94,6 +94,148 @@ jobs:
           for deg in (0,40,90):
               a=math.radians(deg);cam.location=target+Vector((math.sin(a),-math.cos(a),.03))*height*2
               aim(cam,target);scene.render.filepath=str(out/f'face-{deg}.png')
+              bpy.ops.render.render(write_still=True)
+          # Build a standalone face donor without altering the source human or game rig.
+          # Discover genuine installed MPFB targets; use paired controls when available.
+          import re, struct
+          from collections import defaultdict
+          root=Path(root)
+          regions={
+              'Head': ('head',), 'Chin': ('chin',), 'Jaw': ('jaw',),
+              'Cheeks': ('cheek','cheeks'), 'Eyes': ('eye','eyes'),
+              'Brows': ('eyebrow','eyebrows','brow','brows'),
+              'Nose': ('nose',), 'Mouth': ('mouth','lips','lip'),
+              'Ears': ('ear','ears')
+          }
+          inventory=defaultdict(dict)
+          for p in sorted(root.rglob('*')):
+              if not p.is_file() or not p.name.endswith(('.target','.target.gz')): continue
+              stem=p.name.split('.target')[0]
+              inventory[p.parent.name.lower()][stem]=p
+          (out/'target-inventory.json').write_text(json.dumps({k:sorted(v) for k,v in inventory.items()},indent=2))
+          controls=[]
+          selected={}
+          for region, aliases in regions.items():
+              files={}
+              for alias in aliases: files.update(inventory.get(alias,{}))
+              axes=defaultdict(dict)
+              for name,p in files.items():
+                  m=re.match(r'^(.*)-(incr|decr)
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: horizon-mpfb2-review
+          path: review/
+          if-no-files-found: warn
+          retention-days: 7
+,name)
+                  if not m: continue
+                  axis,direction=m.groups()
+                  # Prefer bilateral targets for the first face editor.
+                  if re.search(r'(^|-)(l|r|left|right)(-|$)',axis): continue
+                  axes[axis][direction]=name
+              ranked=sorted(axes,key=lambda a:(len(axes[a])!=2, not any(q in a for q in ('width','height','scale','volume','depth','angle','shape','size')),a))
+              for axis in ranked[:4]:
+                  sides=axes[axis]
+                  controls.append({'region':region,'id':axis,'label':axis.replace('-',' ').title(),
+                                   'negative':sides.get('decr'),'positive':sides.get('incr'),
+                                   'min':-1 if 'decr' in sides else 0,'max':1 if 'incr' in sides else 0})
+                  for n in sides.values(): selected[n]=files[n]
+          # Ensure the two previously proven targets are included even if not ranked.
+          for n,v in applied:
+              p=root/'nose'/(n+'.target.gz')
+              if n not in selected:
+                  selected[n]=p
+                  controls.append({'region':'Nose','id':n,'label':n.replace('-',' ').title(),'negative':None,'positive':n,'min':0,'max':1})
+          assert len(selected)>=12, f'Insufficient facial targets: {len(selected)}'
+          for name,p in selected.items():
+              if human.data.shape_keys.key_blocks.get(name) is None:
+                  T.load_target(human,str(p),weight=0.0)
+              assert human.data.shape_keys.key_blocks.get(name) is not None, name
+          keys=human.data.shape_keys.key_blocks
+          basis=keys[0]
+          # Freeze the donor's macro phenotype, retain individual face deltas.
+          for name in selected: keys[name].value=0.0
+          base=[v.co.copy() for v in basis.data]
+          for k in list(keys)[1:]:
+              if k.name in selected or k.mute or abs(k.value)<1e-8: continue
+              ref=k.relative_key
+              for i in range(len(base)): base[i]+=(k.data[i].co-ref.data[i].co)*k.value
+          body_group=human.vertex_groups.get('body')
+          assert body_group is not None,'MPFB body group missing'
+          body={v.index for v in human.data.vertices if any(g.group==body_group.index and g.weight>0 for g in v.groups)}
+          assert len(body)>1000
+          zmin=min(base[i].z for i in body); zmax=max(base[i].z for i in body)
+          cut=zmin+(zmax-zmin)*.82
+          # Select complete skin polygons above the provisional neck cut; no helper geometry.
+          source_faces=[p for p in human.data.polygons if all(i in body and base[i].z>=cut for i in p.vertices)]
+          ids=sorted({i for p in source_faces for i in p.vertices})
+          assert 500<len(ids)<len(body), f'Unexpected head vertex count: {len(ids)}'
+          remap={v:i for i,v in enumerate(ids)}
+          mesh=bpy.data.meshes.new('HorizonFaceMesh')
+          mesh.from_pydata([base[i] for i in ids],[],[[remap[i] for i in p.vertices] for p in source_faces])
+          mesh.update()
+          head=bpy.data.objects.new('HorizonFace',mesh)
+          bpy.context.collection.objects.link(head)
+          head.matrix_world=human.matrix_world.copy()
+          for p in mesh.polygons: p.use_smooth=True
+          # Preserve source UVs for future skin textures.
+          src_uv=human.data.uv_layers.active
+          if src_uv:
+              uv=mesh.uv_layers.new(name='UVMap')
+              for dst,src in zip(mesh.polygons,source_faces):
+                  for dl,sl in zip(dst.loop_indices,src.loop_indices): uv.data[dl].uv=src_uv.data[sl].uv
+          mat=bpy.data.materials.new('Horizon Skin Study');mat.use_nodes=True
+          bsdf=mat.node_tree.nodes.get('Principled BSDF')
+          bsdf.inputs['Base Color'].default_value=(.48,.28,.19,1)
+          bsdf.inputs['Roughness'].default_value=.62
+          mesh.materials.append(mat)
+          head.shape_key_add(name='Basis')
+          exported=[]
+          for name in selected:
+              k=keys[name];ref=k.relative_key
+              deltas=[k.data[i].co-ref.data[i].co for i in ids]
+              if max(d.length for d in deltas)<1e-6: continue
+              dst=head.shape_key_add(name=name)
+              for j,d in enumerate(deltas): dst.data[j].co=base[ids[j]]+d
+              dst.slider_min=0;dst.slider_max=1;dst.value=0
+              exported.append(name)
+          assert len(exported)>=12, f'Only {len(exported)} nonempty head morphs'
+          for c in controls:
+              for side in ('negative','positive'):
+                  if c[side] not in exported: c[side]=None
+              c['min']=-1 if c['negative'] else 0
+              c['max']=1 if c['positive'] else 0
+          controls=[c for c in controls if c['negative'] or c['positive']]
+          assert len({c['region'] for c in controls})>=4,'Too few facial regions'
+          defaults={n:v for n,v in applied if n in exported}
+          for n,v in defaults.items(): head.data.shape_keys.key_blocks[n].value=v
+          bpy.ops.object.select_all(action='DESELECT')
+          head.select_set(True);bpy.context.view_layer.objects.active=head
+          glb=out/'horizon-face.glb'
+          bpy.ops.export_scene.gltf(filepath=str(glb),export_format='GLB',use_selection=True,export_apply=False,export_morph=True,export_animations=False)
+          # Inspect GLB JSON and verify every nonempty target survived the export.
+          with glb.open('rb') as fh:
+              magic,ver,total=struct.unpack('<4sII',fh.read(12))
+              size,typ=struct.unpack('<I4s',fh.read(8))
+              assert magic==b'glTF' and ver==2 and typ==b'JSON'
+              data=json.loads(fh.read(size))
+          gmesh=next(m for m in data['meshes'] if m.get('extras',{}).get('targetNames'))
+          actual=gmesh['extras']['targetNames']
+          assert set(actual)==set(exported),(actual,exported)
+          assert all(len(p.get('targets',[]))==len(actual) for p in gmesh['primitives'])
+          manifest={'asset':'horizon-face.glb','stage':'unrigged face donor / provisional neck cut','vertices':len(ids),'polygons':len(source_faces),
+                    'morph_count':len(actual),'morph_names':actual,'controls':controls,'default_weights':defaults,
+                    'glb_verified':True,'godot_import_verified':False}
+          (out/'face-controls.json').write_text(json.dumps(manifest,indent=2))
+          print('HORIZON_FACE_EXPORT',json.dumps(manifest))
+          # Isolate the exported head for review; the original donor .blend is already saved.
+          human.hide_render=True
+          human.hide_set(True)
+          bpy.ops.wm.save_as_mainfile(filepath=str(out/'horizon-face-lab.blend'))
+          for deg in (0,40,90):
+              a=math.radians(deg);cam.location=target+Vector((math.sin(a),-math.cos(a),.03))*height*2
+              aim(cam,target);scene.render.filepath=str(out/f'head-{deg}.png')
               bpy.ops.render.render(write_still=True)
           PY
           blender --background --python-exit-code 1 --python /tmp/mpfb_test.py
