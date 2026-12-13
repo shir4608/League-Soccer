@@ -1,4 +1,4 @@
-name: Horizon Hand Integration - donor extraction
+name: Horizon Character Art Studio - male face studies
 on:
   push:
     branches: [horizon-blender-lab]
@@ -54,8 +54,11 @@ jobs:
           bpy.ops.object.select_all(action='SELECT')
           bpy.ops.object.delete(use_global=False)
           human=H.create_human()
-          P.set_value('gender',0.0,entity_reference=human)
+          P.set_value('gender',1.0,entity_reference=human)
+          P.set_value('age',0.5,entity_reference=human)
           T.reapply_macro_details(human)
+          macro_weights={k.name:k.value for k in human.data.shape_keys.key_blocks if k.name.startswith('$') and abs(k.value)>0.001}
+          print('HORIZON_MACRO_WEIGHTS',json.dumps(macro_weights))
           root=L.get_mpfb_data('targets')
           applied=[]
           for name,value in [('nose-volume-incr',.35),('nose-scale-horiz-incr',.45)]:
@@ -425,34 +428,70 @@ jobs:
               a=math.radians(deg);cam.location=target+Vector((math.sin(a),-math.cos(a),.03))*height*2
               aim(cam,target);scene.render.filepath=str(out/f'head-{deg}.png')
               bpy.ops.render.render(write_still=True)
-          # Export the original MPFB skin topology at neutral face weights.
-          # Include complete distal arms, so the exact wrist cut can be calibrated
-          # against the original League-Soccer arm rather than guessed here.
-          import gzip
-          assert src_uv is not None,'Missing source skin UVs'
-          human.data.calc_loop_triangles()
-          all_ids=sorted(body)
-          index={v:i for i,v in enumerate(all_ids)}
-          skin_tri=[]
-          for tri in human.data.loop_triangles:
-              if all(i in body for i in tri.vertices):
-                  skin_tri.append({'v':[index[i] for i in tri.vertices],
-                                   'uv':[list(src_uv.data[j].uv) for j in tri.loops]})
-          world=[human.matrix_world@base[i] for i in all_ids]
-          # Match glTF Y-up coordinates and texture convention.
-          pos=[[float(v.x),float(v.z),float(-v.y)] for v in world]
-          for tri in skin_tri: tri['uv']=[[u,1-v] for u,v in tri['uv']]
-          xmin=min(v[0] for v in pos);xmax=max(v[0] for v in pos)
-          assert xmin<-.25 and xmax>.25,(xmin,xmax)
-          assert len(skin_tri)>5000
-          donor={'source':'MPFB2 CC0 human basemesh','coordinates':'glTF Y up, meters',
-                 'positions':pos,'triangles':skin_tri,'skin_asset':skin_path.stem,
-                 'left_right_extents':[xmin,xmax],'source_macro':'same neutral donor as Art 002',
-                 'intended_use':'wrist cut and fitting to existing elbow joints; no new bones'}
-          with gzip.open(out/'hand-donor-skin.json.gz','wt',encoding='utf-8') as stream:
-              json.dump(donor,stream,separators=(',',':'))
-          print('HORIZON_HAND_DONOR',json.dumps({'vertices':len(pos),'triangles':len(skin_tri),
-                                              'x_extents':[xmin,xmax],'uv_preserved':True}))
+          # Face studies: stronger but bounded sculpt recipes, identical camera and assets.
+          recipes={
+           '00-neutral':{},
+           '01-wonderkid':{'head-scale-horiz':-.38,'head-scale-vert':-.18,'chin-width':-.48,
+            'chin-height':-.34,'chin-bones':-.30,'cheek-volume':.46,'cheek-bones':-.12,
+            'eye-scale':.18,'eye-height1':.16,'brow-height':.22,'nose-scale-depth':-.28,
+            'nose-scale-horiz':-.20,'mouth-lowerlip-volume':.30},
+           '02-powerhouse':{'head-scale-horiz':.50,'head-scale-depth':.28,'head-scale-vert':-.20,
+            'chin-width':.78,'chin-bones':.65,'chin-height':.22,'cheek-bones':.45,
+            'cheek-volume':.16,'eye-scale':-.24,'eye-height1':-.38,'brow-height':-.42,
+            'brow-depth':.28,'nose-scale-horiz':.44,'nose-scale-depth':.28,'mouth-lowerlip-volume':-.18},
+           '03-sharp':{'head-scale-horiz':-.45,'head-scale-vert':.30,'head-scale-depth':.12,
+            'chin-width':-.18,'chin-height':.45,'chin-bones':.38,'cheek-bones':.72,
+            'cheek-volume':-.52,'eye-scale':-.18,'eye-height1':-.34,'brow-height':-.18,
+            'nose-scale-depth':.50,'nose-scale-horiz':-.23,'mouth-lowerlip-volume':-.20,
+            'asym-nose-1':.14,'jaw-asym-1':-.12}
+          }
+          objects=[head]+eyes+[d for _,d,_ in fitted]
+          control_by_id={c['id']:c for c in controls}
+          results={}
+          from itertools import combinations
+          def apply_recipe(recipe):
+              weights={}
+              for ident,value in recipe.items():
+                  assert ident in control_by_id,('Unknown control',ident)
+                  c=control_by_id[ident]
+                  name=c['positive'] if value>0 else c['negative']
+                  assert name and c['min']<=value<=c['max'],(ident,value)
+                  weights[name]=abs(value)
+              for obj in objects:
+                  for k in list(obj.data.shape_keys.key_blocks)[1:]: k.value=weights.get(k.name,0)
+              bpy.context.view_layer.update()
+              return weights
+          scene.cycles.use_denoising=True
+          scene.cycles.samples=48
+          scene.view_settings.exposure=-.45
+          scene.world.node_tree.nodes['Background'].inputs[1].default_value=.30
+          for light in bpy.data.lights: light.energy*=.70
+          scene.render.resolution_x=800
+          scene.render.resolution_y=800
+          study_dir=out/'sculpt-studies';study_dir.mkdir(exist_ok=True)
+          positions={}
+          for label,recipe in recipes.items():
+              weights=apply_recipe(recipe)
+              ev=head.evaluated_get(bpy.context.evaluated_depsgraph_get())
+              positions[label]=[v.co.copy() for v in ev.data.vertices]
+              results[label]={'controls':recipe,'weights':weights}
+              for deg in (0,40,90):
+                  a=math.radians(deg)
+                  cam.location=target+Vector((math.sin(a),-math.cos(a),.03))*height*2
+                  aim(cam,target)
+                  scene.render.filepath=str(study_dir/f'{label}-{deg}.png')
+                  bpy.ops.render.render(write_still=True)
+          distances={}
+          for a,b in combinations(recipes,2):
+              d=[(p-q).length for p,q in zip(positions[a],positions[b])]
+              distances[a+' vs '+b]={'rms_mm':round(1000*math.sqrt(sum(x*x for x in d)/len(d)),2),'max_mm':round(1000*max(d),2)}
+          assert all(d['max_mm']>2 for d in distances.values()),'Insufficient geometric variation'
+          audit={'macro_gender':1.0,'macro_age':.5,'macro_weights':macro_weights,'recipes':results,
+                 'pairwise_displacement':distances,'note':'Local mesh displacement, assumed meter units; visual approval required.'}
+          (out/'sculpt-studies.json').write_text(json.dumps(audit,indent=2))
+          print('HORIZON_SCULPT_STUDIES',json.dumps(audit))
+          apply_recipe(recipes['02-powerhouse'])
+          bpy.ops.wm.save_as_mainfile(filepath=str(out/'horizon-sculpt-studio.blend'))
           PY
           blender --background --python-exit-code 1 --python /tmp/mpfb_test.py
       - uses: actions/upload-artifact@v4
