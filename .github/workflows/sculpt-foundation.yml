@@ -1,0 +1,27 @@
+name: Horizon Sculpt Foundation 0.5.7
+on:
+  push:
+    branches: [godot-bridge-lab]
+    paths:
+      - 'labs/sculpt-foundation/**'
+      - '.github/workflows/sculpt-foundation.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  validate:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install numeric dependency
+        run: python3 -m pip install --break-system-packages numpy
+      - name: Validate against original model
+        run: |
+          set -euo pipefail
+          python3 labs/sculpt-foundation/test_foundation.py data/media/objects/players/models/fullbody.ase | tee sculpt-validation.log
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: sculpt-foundation-validation
+          path: sculpt-validation.log
