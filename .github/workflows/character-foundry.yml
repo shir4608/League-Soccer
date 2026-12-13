@@ -70,8 +70,19 @@ jobs:
           export GODOT_ANDROID_KEYSTORE_DEBUG_USER=androiddebugkey
           export GODOT_ANDROID_KEYSTORE_DEBUG_PASSWORD=android
           cd labs/character-foundry/project
+          Godot_v4.6-stable_linux.x86_64 --headless --editor --import --path . --quit 2>&1 | tee ../android-import.log
+          if grep -E 'SCRIPT ERROR|Parse Error' ../android-import.log; then exit 1; fi
           Godot_v4.6-stable_linux.x86_64 --headless --verbose --path . --export-debug Android "$PWD/../Horizon-Character-Foundry-0.5.1.apk" 2>&1 | tee ../export.log
           test -s ../Horizon-Character-Foundry-0.5.1.apk
+          "$ANDROID_HOME/build-tools/35.0.1/apksigner" verify --verbose ../Horizon-Character-Foundry-0.5.1.apk
+          python3 - <<'PY'
+          from zipfile import ZipFile
+          with ZipFile("../Horizon-Character-Foundry-0.5.1.apk") as z:
+              assert z.testzip() is None
+              assert any(n.startswith("lib/arm64-v8a/") for n in z.namelist())
+              assert "AndroidManifest.xml" in z.namelist()
+              print("APK archive verified")
+          PY
       - uses: actions/upload-artifact@v4
         with:
           name: Horizon-Character-Foundry-0.5.1-APK
