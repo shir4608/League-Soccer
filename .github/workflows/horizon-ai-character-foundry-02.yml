@@ -2,7 +2,7 @@ name: Horizon AI Character Foundry 02 - WK004
 on:
   push:
     branches: [horizon-ai-character-foundry]
-    paths: [wk004-reference.png, wk004-reference.jpg, wk004-reference.jpeg, wk004-reference.webp]
+    paths: ['.github/workflows/horizon-ai-character-foundry-02.yml']
   workflow_dispatch:
 permissions:
   contents: read
@@ -16,7 +16,18 @@ jobs:
         run: |
           echo 'c08fbb5b983a77cf385c099684f3d38ebd511fb3a1c9ac10fd07ddf76f5d4bdd  master-bald.glb' | sha256sum -c -
           mkdir -p foundry-output
-          ls wk004-reference.*
+          curl -fL --retry 2 --connect-timeout 20 --max-time 120 'https://cdn.mint.gg/owned-artifacts/f7878623d13a578da605b602814166d66e609f850b58aefa6e5a8ae9d1b0d2ef' -o foundry-output/mint-african-man-head.glb
+          python3 - <<'PY'
+          import json, struct, pathlib, hashlib
+          p=pathlib.Path('foundry-output/mint-african-man-head.glb')
+          b=p.read_bytes()
+          assert b[:4]==b'glTF' and len(b)==1647524, 'Unexpected donor asset'
+          n=struct.unpack_from('<I',b,12)[0]
+          j=json.loads(b[20:20+n])
+          count=sum(j['accessors'][q['indices']]['count']//3 for m in j['meshes'] for q in m['primitives'])
+          assert count==19222, count
+          pathlib.Path('foundry-output/donor-provenance.json').write_text(json.dumps({'source':'https://mint.gg/free-3d-models/african-man-head','license':'CC0 1.0 Universal (as stated on source page)','sha256':hashlib.sha256(b).hexdigest(),'triangles':count,'note':'Young adult appearance; precise age and nationality not specified. Unmodified donor.'},indent=2))
+          PY
       - name: Install Blender 4.2
         run: |
           set -euo pipefail
@@ -32,16 +43,18 @@ jobs:
       - name: Render actual source head
         run: |
           cat > /tmp/render_head.py <<'PY'
-          import bpy, math
+          import bpy, math, os
           from mathutils import Vector
           from pathlib import Path
           bpy.ops.wm.read_factory_settings(use_empty=True)
-          bpy.ops.import_scene.gltf(filepath=str(Path("master-bald.glb").resolve()))
+          source=os.environ.get("HEAD_SOURCE","master-bald.glb")
+          label_prefix=os.environ.get("HEAD_LABEL","source")
+          bpy.ops.import_scene.gltf(filepath=str(Path(source).resolve()))
           mesh=[o for o in bpy.context.scene.objects if o.type=="MESH"]
           assert len(mesh)==1
           obj=mesh[0]
           obj.data.calc_loop_triangles()
-          assert len(obj.data.loop_triangles)==18880
+          assert len(obj.data.loop_triangles)==(18880 if label_prefix=="source" else 19222)
           points=[obj.matrix_world @ v.co for v in obj.data.vertices]
           low=Vector(tuple(min(p[i] for p in points) for i in range(3)))
           high=Vector(tuple(max(p[i] for p in points) for i in range(3)))
@@ -78,10 +91,11 @@ jobs:
               a=math.radians(angle)
               cam.location=center+Vector((4*math.sin(a),-4*math.cos(a),0))
               aim(cam)
-              sc.render.filepath=str(Path("foundry-output/source-"+label+".png").resolve())
+              sc.render.filepath=str(Path("foundry-output/"+label_prefix+"-"+label+".png").resolve())
               bpy.ops.render.render(write_still=True)
           PY
           blender --background --python-exit-code 1 --python /tmp/render_head.py
+          HEAD_SOURCE=foundry-output/mint-african-man-head.glb HEAD_LABEL=donor blender --background --python-exit-code 1 --python /tmp/render_head.py
       - uses: actions/setup-python@v5
         with:
           python-version: '3.10'
@@ -122,8 +136,7 @@ jobs:
           from tsr.system import TSR
           torch.set_num_threads(min(4,os.cpu_count() or 1))
           out=Path("foundry-output")
-          refs=list(Path(".").glob("wk004-reference.*"))
-          assert len(refs)==1, "Provide exactly one WK004 reference image"
+          refs=[out/"donor-front.png"]
           image=Image.open(refs[0]).convert("RGBA")
           image.thumbnail((768,768),Image.Resampling.LANCZOS)
           bg=Image.new("RGBA",image.size,(128,128,128,255))
