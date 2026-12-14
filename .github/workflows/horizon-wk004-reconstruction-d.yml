@@ -9,7 +9,7 @@ permissions:
 jobs:
   sculpt:
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
       - name: Verify and extract original source
@@ -19,9 +19,18 @@ jobs:
           python3 -m py_compile horizon_art_lab/wk004_reconstruction_d.py
       - name: Install Blender
         run: |
-          sudo apt-get update
-          sudo apt-get install -y blender python3-numpy
-          blender --version
+          set -euo pipefail
+          version=4.2.0
+          archive=blender-${version}-linux-x64.tar.xz
+          for base in https://download.blender.org/release/Blender4.2 https://ftp.halifax.rwth-aachen.de/blender/release/Blender4.2; do
+            if curl --fail --location --retry 2 --connect-timeout 20 --max-time 240 "$base/$archive" -o /tmp/blender.tar.xz && tar -tJf /tmp/blender.tar.xz >/dev/null; then
+              tar -xJf /tmp/blender.tar.xz -C /tmp
+              echo "/tmp/blender-${version}-linux-x64" >> "$GITHUB_PATH"
+              "/tmp/blender-${version}-linux-x64/blender" --version
+              exit 0
+            fi
+          done
+          exit 1
       - name: Sculpt and render
         run: |
           set -o pipefail
