@@ -1,4 +1,4 @@
-name: Horizon Face Generator Lab - Fixed Skull 001
+name: Horizon Face Generator Lab 002 - Free Identity
 on:
   push:
     branches: [horizon-blender-lab]
@@ -781,71 +781,61 @@ jobs:
               # Low taper at temples/nape, irregular rather than a ruler-straight hairline.
               f=math.cos(phi)
               return math.radians(62+24*(1-f)+5*math.sin(phi)**2+1.7*math.sin(phi*7)+.8*math.sin(phi*19))
-          # Face Generator Lab 001. Keep the existing STAR scalp and neck exact.
-          # A separate workflow: hair development remains untouched.
+          # Face Generator 002: free facial identity, modest skull freedom, fixed neck seam.
           import numpy as np
           from mathutils import Vector
           study_dir=out/'face-generator';study_dir.mkdir(exist_ok=True)
           apply_recipe(star)
           control_map={c['id']:c for c in controls}
-          # Lock high-level head axes and forehead entirely; use measured local target support.
           head_blocks=head.data.shape_keys.key_blocks
           base_xyz=np.array([tuple(p.co) for p in head_blocks[0].data],dtype=np.float64)
           star_xyz=np.array([tuple(v.co) for v in head.evaluated_get(bpy.context.evaluated_depsgraph_get()).data.vertices],dtype=np.float64)
-          # Lock the union of actual scalp ray triangles and upper head / rear skull / neck.
-          protected=set()
-          for r in range(33):
-              for k in range(120):
-                  phi=2*math.pi*k/120
-                  theta=boundary(phi)*r/32
+          # Freeze the lowest neck band, not the face or the entire rear skull.
+          z0=float(base_xyz[:,2].min())
+          locked=np.flatnonzero(base_xyz[:,2]<=z0+.014)
+          assert len(locked)>10,(z0,len(locked))
+          r=np.clip((base_xyz[:,2]-z0-.014)/.038,0,1)
+          mask=(r*r*(3-2*r))[:,None]
+          # Preserve STAR geometry exactly while attenuating future deltas near neck.
+          # The original 111 names stay intact, but this masked head must be exported
+          # for production use; the old Godot head does not have the mask yet.
+          basis_new=base_xyz+(1-mask)*(star_xyz-base_xyz)
+          deltas={}
+          for key in list(head_blocks)[1:]:
+              old=np.array([tuple(p.co) for p in key.data],dtype=np.float64)-base_xyz
+              deltas[key.name]=old*mask
+              key.data.foreach_set('co',(basis_new+deltas[key.name]).astype(np.float32).ravel())
+          head_blocks[0].data.foreach_set('co',basis_new.astype(np.float32).ravel())
+          head.data.update()
+          apply_recipe(star)
+          actual=np.array([tuple(v.co) for v in head.evaluated_get(bpy.context.evaluated_depsgraph_get()).data.vertices])
+          assert float(np.linalg.norm(actual-star_xyz,axis=1).max())<2e-6
+          # Track scalp displacement, rather than rejecting every target that touches it.
+          scalp_ids=set()
+          for rr in range(25):
+              for k in range(96):
+                  phi=2*math.pi*k/96;theta=boundary(phi)*rr/24
                   p,n,tri,w=scalp(ray_direction(phi,theta))
-                  protected.update(tri)
-          # Also protect the entire skull above brow and the rear skull, ear and neck regions.
-          # Coordinates are MPFB local meters, -Y anterior.
-          for i,(x,y,z) in enumerate(base_xyz):
-              if z>=1.663 or y>=-.045 or z<=1.49 or (abs(x)>.069 and y>-.085):
-                  protected.add(i)
-          locked=np.array(sorted(protected),dtype=int)
-          assert 100<len(locked)<len(base_xyz),len(locked)
-          # Candidate controls only if both directions have negligible movement on locked zone.
-          # No changes to the production morphs, so accepted recipes are directly reusable in Godot.
+                  scalp_ids.update(tri)
+          scalp_ids=np.array(sorted(scalp_ids),dtype=int)
           candidate_ranges={
-           'chin-width':.22,'chin-height':.18,'chin-bones':.18,'chin-cleft':.15,
-           'cheek-bones':.25,'cheek-volume':.28,'cheek-inner':.20,
-           'eye-scale':.18,'eye-height1':.22,'eye-height2':.15,'eye-height3':.15,
-           'eye-trans':.18,'eye-vertical':.12,'brow-height':.18,'brow-angle':.18,'brow-depth':.13,
-           'nose-scale-depth':.27,'nose-scale-horiz':.32,'nose-point-width':.26,'nose-nostrils-width':.25,
-           'nose-bridge-curve':.20,'nose-hump':.17,'nose-width1':.20,'nose-width2':.24,'nose-width3':.24,
-           'nose-tip-elevation':.20,'mouth-cupidsbow-width':.20,'mouth-lowerlip-height':.18,
-           'mouth-lowerlip-volume':.22,'mouth-lowerlip-width':.20,'mouth-upperlip-volume':.23,
-           'mouth-scale-horiz':.23,'jaw-asym-1':.065,'asym-nose-1':.065,'asym-mouth-1':.065,
-           'chin-jaw-drop':.14,'chin-prognathism':.18,'mandible-angle':.15,'orbital-ridge':.12}
-          # Measure exact additive support on protected head vertices and every available hair mesh.
-          # Lock tolerance is 0.000001 m per target, and 0.00001 m for final combined candidate.
-          hair_checks=list(hair_library.values())
-          allowed={};rejected={};support={}
-          for ident,span in candidate_ranges.items():
-              c=control_map.get(ident)
-              if not c:continue
-              names=[c[side] for side in ('positive','negative') if c.get(side)]
-              worst=0
-              for name in names:
-                  k=head_blocks.get(name)
-                  if not k:continue
-                  d=np.array([tuple(p.co) for p in k.data])-base_xyz
-                  worst=max(worst,float(np.linalg.norm(d[locked],axis=1).max()))
-                  for groom in hair_checks:
-                      ks=groom.data.shape_keys.key_blocks
-                      g=ks.get(name)
-                      if g:
-                          worst=max(worst,max((a.co-b.co).length for a,b in zip(g.data,ks[0].data)))
-              support[ident]=worst
-              if worst<=1e-6:allowed[ident]=span
-              else:rejected[ident]=worst
-          # Hair on top of the fixed STAR skull is fixed for every preview.
-          assert len(allowed)>=8,('Too few truly localized controls; inspect support audit',support)
-          print('HORIZON_FIXED_SKULL',json.dumps({'locked_vertices':len(locked),'total_vertices':len(base_xyz),
-           'allowed':allowed,'rejected':rejected,'support_m':support}),flush=True)
+           'head-scale-horiz':.27,'head-scale-vert':.24,'head-scale-depth':.24,
+           'forehead-projection':.30,'forehead-temple':.28,
+           'chin-width':.69,'chin-height':.55,'chin-bones':.56,'chin-cleft':.34,
+           'cheek-bones':.64,'cheek-volume':.75,'cheek-inner':.53,
+           'eye-scale':.63,'eye-height1':.68,'eye-height2':.53,'eye-height3':.58,
+           'eye-trans':.52,'eye-vertical':.42,'brow-height':.54,'brow-angle':.55,'brow-depth':.43,
+           'nose-scale-depth':.68,'nose-scale-horiz':.79,'nose-point-width':.66,'nose-nostrils-width':.58,
+           'nose-bridge-curve':.56,'nose-hump':.45,'nose-width1':.57,'nose-width2':.65,'nose-width3':.59,
+           'nose-tip-elevation':.52,'mouth-cupidsbow-width':.55,'mouth-lowerlip-height':.49,
+           'mouth-lowerlip-volume':.61,'mouth-lowerlip-width':.57,'mouth-upperlip-volume':.64,
+           'mouth-scale-horiz':.64,'jaw-asym-1':.11,'asym-nose-1':.11,'asym-mouth-1':.11,
+           'chin-jaw-drop':.45,'chin-prognathism':.51,'mandible-angle':.48,'orbital-ridge':.42,
+           'ear-scale':.24,'ear-wing':.23}
+          allowed={k:v for k,v in candidate_ranges.items() if k in control_map}
+          assert len(allowed)>=38,len(allowed)
+          print('HORIZON_NECK_MASK',json.dumps({'locked_vertices':len(locked),'neck_min_z':z0,
+           'transition_m':.038,'scalp_vertices':len(scalp_ids),'allowed_controls':allowed}),flush=True)
           # Skin blend is independent of facial morphology. Blend genuine same-UV diffuse images
           # while retaining source detail. This material recipe can be recreated in Godot.
           light=skin_library['young_caucasian_male2']
@@ -869,11 +859,14 @@ jobs:
           scene.render.resolution_x=320;scene.render.resolution_y=320
           scene.cycles.samples=12;scene.cycles.use_denoising=True
           cam.data.ortho_scale=height*.19
-          rng=random.Random(91427)
+          rng=random.Random(512039)
           families={
-           'soft':{'chin-height':-.07,'chin-width':-.05,'cheek-volume':.10,'eye-height1':.07,'brow-height':.05},
-           'balanced':{},
-           'defined':{'cheek-bones':.10,'chin-width':.08,'chin-bones':.06,'eye-height1':-.05}
+           'soft':{'chin-height':-.22,'chin-width':-.17,'cheek-volume':.33,'eye-height1':.29,'brow-height':.22,'nose-scale-depth':-.21,'mouth-upperlip-volume':.22},
+           'angular':{'chin-width':.35,'cheek-bones':.38,'cheek-volume':-.25,'mandible-angle':.31,'nose-scale-depth':.31,'eye-height1':-.16},
+           'wide':{'head-scale-horiz':.16,'nose-scale-horiz':.41,'nose-point-width':.25,'mouth-scale-horiz':.26,'eye-trans':.23,'chin-width':.25},
+           'narrow':{'head-scale-horiz':-.16,'nose-scale-horiz':-.38,'nose-scale-depth':.27,'mouth-scale-horiz':-.24,'eye-trans':-.18,'chin-width':-.25},
+           'open_eyes':{'eye-scale':.30,'eye-height1':.35,'brow-height':.18,'chin-bones':-.14},
+           'defined_eyes':{'eye-scale':-.21,'eye-height1':-.28,'brow-depth':.22,'orbital-ridge':.19,'cheek-bones':.23}
           }
           def set_tone(depth,undertone):
               blend.inputs[0].default_value=depth
@@ -881,52 +874,103 @@ jobs:
           def evaluated_head():
               bpy.context.view_layer.update()
               return np.array([tuple(v.co) for v in head.evaluated_get(bpy.context.evaluated_depsgraph_get()).data.vertices])
+          def predict(recipe):
+              # Match apply_recipe exactly, including any alias overwrite.
+              weights={}
+              for ident,value in recipe.items():
+                  c=control_map[ident]
+                  name=c['positive'] if value>0 else c['negative']
+                  if name:weights[name]=abs(value)
+              result=basis_new.copy()
+              for name,weight in weights.items():
+                  if name in deltas and weight:result+=deltas[name]*weight
+              return result
+          tri=np.array(triangles,dtype=int)
+          orig=star_xyz[tri]
+          area0=np.linalg.norm(np.cross(orig[:,1]-orig[:,0],orig[:,2]-orig[:,0]),axis=1)
+          area_ok=area0>1e-9
+          # Facial region descriptor excludes the neck and most rear skull.
+          face_ids=np.flatnonzero((base_xyz[:,1]<-.078)&(base_xyz[:,2]>z0+.065)&(base_xyz[:,2]<1.68))
+          assert len(face_ids)>100,len(face_ids)
           def geometry_score(xyz):
-              displacement=np.linalg.norm(xyz-star_xyz,axis=1)
+              diff=xyz-star_xyz
+              displacement=np.linalg.norm(diff,axis=1)
               drift=float(displacement[locked].max())
-              if drift>1e-5:return False,drift,0.0
-              # Reject extreme displacement and collapsed/excessively stretched triangle edges.
-              if float(displacement.max())>.018:return False,drift,0.0
-              tri=np.array(triangles,dtype=int)
-              orig=star_xyz[tri];curr=xyz[tri]
-              area0=np.linalg.norm(np.cross(orig[:,1]-orig[:,0],orig[:,2]-orig[:,0]),axis=1)
+              scalp_drift=float(displacement[scalp_ids].max())
+              if drift>2e-6 or scalp_drift>.019 or displacement.max()>.043:return None
+              curr=xyz[tri]
               area1=np.linalg.norm(np.cross(curr[:,1]-curr[:,0],curr[:,2]-curr[:,0]),axis=1)
-              ok=area0>1e-9
-              ratios=area1[ok]/area0[ok]
-              if np.any(ratios<.18) or np.any(ratios>4.0):return False,drift,0.0
-              return True,drift,float(np.sqrt(np.mean(displacement**2)))
-          accepted=[];failures=0
-          for attempt in range(480):
-              if len(accepted)>=120:break
-              family=list(families)[len(accepted)%3]
+              ratios=area1[area_ok]/area0[area_ok]
+              if np.any(ratios<.12) or np.any(ratios>6.0):return None
+              face_rms=float(np.sqrt(np.mean(displacement[face_ids]**2)))
+              return {'neck_drift_m':drift,'scalp_drift_m':scalp_drift,'face_rms_m':face_rms,
+                      'max_displacement_m':float(displacement.max())}
+          pool=[];failures=0
+          for attempt in range(500):
+              family=list(families)[attempt%len(families)]
               recipe=dict(star)
               for ident,span in allowed.items():
                   c=control_map[ident]
-                  value=star.get(ident,0)+families[family].get(ident,0)+rng.gauss(0,span*.64)
-                  recipe[ident]=max(c['min'],min(c['max'],max(-.55,min(.55,value))))
-              apply_recipe(recipe)
-              ok,drift,variation=geometry_score(evaluated_head())
-              if not ok or variation<.00035:
+                  value=star.get(ident,0)+families[family].get(ident,0)+rng.uniform(-span,span)*.83
+                  # Head axes are deliberately restricted; facial features can reach near full range.
+                  if ident.startswith('head-scale'):
+                      value=max(star.get(ident,0)-span,min(star.get(ident,0)+span,value))
+                  value=max(c['min'],min(c['max'],max(-.95,min(.95,value))))
+                  # One-sided controls cannot be assigned zero if apply_recipe expects negative target.
+                  if value==0 and not c['negative']:value=.000001
+                  recipe[ident]=value
+              xyz=predict(recipe)
+              metrics=geometry_score(xyz)
+              if not metrics or metrics['face_rms_m']<.00125:
                   failures+=1;continue
-              # Stratified palette independent of family and face shape.
-              depth=(len(accepted)%6+rng.uniform(.12,.88))/6
+              desc=(xyz[face_ids]-star_xyz[face_ids]).astype(np.float32).ravel()
+              pool.append({'family':family,'controls':recipe,'metrics':metrics,'descriptor':desc})
+          assert len(pool)>=24,('Insufficient valid diversity',len(pool),failures)
+          # Farthest-point sampling selects visually different geometry before skin colors are assigned.
+          features=np.stack([p['descriptor'] for p in pool])
+          chosen=[int(np.argmax(np.linalg.norm(features,axis=1)))]
+          mind=np.linalg.norm(features-features[chosen[0]],axis=1)
+          while len(chosen)<min(36,len(pool)):
+              mind[chosen]=-1
+              j=int(np.argmax(mind));chosen.append(j)
+              mind=np.minimum(mind,np.linalg.norm(features-features[j],axis=1))
+          scene.render.resolution_x=448;scene.render.resolution_y=448
+          scene.cycles.samples=20;scene.cycles.use_denoising=True
+          # Fixed skin for shape comparison; variable skin for the finished identity view.
+          set_tone(.30,0)
+          apply_recipe(star)
+          for deg in (0,40):render_angle('BASE-STAR',deg)
+          accepted=[]
+          for number,j in enumerate(chosen,1):
+              p=pool[j];recipe=p['controls'];label=f'V{number:03d}'
+              apply_recipe(recipe)
+              xyz=evaluated_head()
+              assert np.max(np.linalg.norm(xyz-predict(recipe),axis=1))<2e-6,label
+              metrics=geometry_score(xyz)
+              assert metrics is not None,label
+              set_tone(.30,0)
+              render_angle(label+'-neutral-skin',0)
+              depth=((number-1)%6+rng.uniform(.12,.88))/6
               undertone=rng.uniform(-.8,.8)
               set_tone(depth,undertone)
-              label=f'F{len(accepted)+1:03d}'
-              record={'id':label,'family':family,'controls':recipe,'skin_mix':depth,'undertone':undertone,
-                'locked_drift_m':drift,'rms_change_m':variation}
-              accepted.append(record)
-              for deg in (0,40):
-                  render_angle(label,deg)
-              if len(accepted)%10==0:print('HORIZON_FACE_PROGRESS',len(accepted),flush=True)
-          assert len(accepted)==120,(len(accepted),failures)
-          audit={'count':len(accepted),'rejected_geometry':failures,'fixed_skull':True,
-           'protected_vertices':len(locked),'allowed_controls':allowed,'rejected_controls':rejected,
-           'max_locked_drift_m':max(c['locked_drift_m'] for c in accepted),
-           'skin_sources':['young_caucasian_male2','young_african_male'],
-           'candidates':accepted,'scope':'Geometry filters are not a beauty/age classifier; human visual curation follows. Blender previews, not Godot integration.'}
+              for deg in (0,40):render_angle(label,deg)
+              accepted.append({'id':label,'family':p['family'],'controls':recipe,'skin_mix':depth,'undertone':undertone,**metrics})
+              print('HORIZON_FACE_VARIANT',label,json.dumps(metrics),flush=True)
+          # Preserve a reproducible neck mask and head morph asset, separately from game assets.
+          apply_recipe(star)
+          set_tone(.30,0)
+          (study_dir/'neck-mask.json').write_text(json.dumps({'base_shift_m':(basis_new-base_xyz).tolist(),
+           'weights':mask[:,0].tolist(),'locked_indices':locked.tolist(),'vertex_count':len(base_xyz)},separators=(',',':')))
+          audit={'tested':500,'valid_pool':len(pool),'rejected_geometry_or_low_variation':failures,'rendered':len(accepted),
+           'protected_neck_vertices':len(locked),'allowed_controls':allowed,
+           'max_neck_drift_m':max(c['neck_drift_m'] for c in accepted),
+           'max_scalp_drift_m':max(c['scalp_drift_m'] for c in accepted),
+           'face_rms_range_m':[min(c['face_rms_m'] for c in accepted),max(c['face_rms_m'] for c in accepted)],
+           'candidates':accepted,'scope':'Blender preview with modified neck-masked morph asset; existing Godot mesh not modified. Geometry diversity is not an aesthetic score. Hair compatibility requires checking new grooms.'}
           (study_dir/'face-generator.json').write_text(json.dumps(audit,indent=2))
-          print('HORIZON_FACE_GENERATOR',json.dumps({k:v for k,v in audit.items() if k!='candidates'}),flush=True)
+          print('HORIZON_FACE_GENERATOR_002',json.dumps({k:v for k,v in audit.items() if k!='candidates'}),flush=True)
+          bpy.ops.file.pack_all()
+          bpy.ops.wm.save_as_mainfile(filepath=str(study_dir/'horizon-face-generator-002.blend'))
           PY
           blender --background --python-exit-code 1 --python /tmp/mpfb_test.py
       - uses: actions/upload-artifact@v4
