@@ -155,7 +155,7 @@ jobs:
           replace("  if (bridgePoseSent && stamp>=bridgePoseLast_ms && stamp-bridgePoseLast_ms<50) return;", """  const int hz=bridgeHz.load();
             if (bridgePoseSent && !bridgeDue(stamp,bridgePoseLast_ms,hz)) return;
             BridgeTiming poseTiming(bridgePoseUs);""")
-          replace('    o << ",\\"pose_v\\":1,\\"pose_ms\\":" << stamp << ",\\"pose_rows\\":[";', '''    std::vector<std::uint8_t> binary;
+          replace('  o << ",\\"pose_v\\":1,\\"pose_ms\\":" << stamp << ",\\"pose_rows\\":[";', '''    std::vector<std::uint8_t> binary;
               binary.reserve(22*193);
               auto write=[&](std::int32_t v,int bytes) {
                 const auto u=static_cast<std::uint32_t>(v);
@@ -163,7 +163,7 @@ jobs:
               };
               if(hz) o << ",\\"pose_v\\":2,\\"pose_ms\\":" << stamp << ",\\"pose_b64\\":\\"";
               else o << ",\\"pose_v\\":1,\\"pose_ms\\":" << stamp << ",\\"pose_rows\\":[";''')
-          replace('        if(count) o << \',\';\n        o << \'[\' << team << \',\' << player->GetID();', '''        if(hz) {
+          replace('      if(count) o << \',\';\n      o << \'[\' << team << \',\' << player->GetID();', '''        if(hz) {
                     write(team,1);write(player->GetID(),4);
                     for(std::size_t i=0;i<names.size();++i) {
                       for(int k=0;k<3;++k) {
@@ -178,7 +178,7 @@ jobs:
                   }
                   if(count) o << ',';
                   o << '[' << team << ',' << player->GetID();''')
-          replace("    if(count!=22) return;\n    o << ']';", """    if(count!=22) return;
+          replace("  if(count!=22) return;\n  o << ']';", """    if(count!=22) return;
               if(hz) o << bridgeBase64(binary) << '"';
               else o << ']';""")
           replace("  const int n=static_cast<int>(combined.size());", '''  if (!combined.empty() && combined.back()=='}') {
