@@ -1,0 +1,430 @@
+name: Horizon Hair Polish 002 - Root Fill and Living Hair Prep
+on:
+  push:
+    branches: [horizon-blender-lab]
+    paths: ['.github/workflows/horizon-hair-polish-002.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  mpfb:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 100
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install official Blender 4.2 LTS
+        run: |
+          mkdir -p review
+          archive=blender-4.2.3-linux-x64.tar.xz
+          downloaded=0
+          for base in https://mirror.blender.org/release/Blender4.2 https://download.blender.org/release/Blender4.2 https://ftp.blender.org/release/Blender4.2 https://mirror.nju.edu.cn/blender/blender-release/Blender4.2; do
+            echo "Trying Blender source: $base"
+            rm -f /tmp/blender.tar.xz
+            if curl -fL --retry 1 --connect-timeout 20 --max-time 240 "$base/$archive" -o /tmp/blender.tar.xz && test "$(stat -c%s /tmp/blender.tar.xz)" = 351870156 && xz -t /tmp/blender.tar.xz; then
+              downloaded=1
+              break
+            fi
+          done
+          test "$downloaded" = 1 || { echo "::error::All Blender download sources failed"; exit 1; }
+          tar -xf /tmp/blender.tar.xz -C /tmp
+          echo "/tmp/blender-4.2.3-linux-x64" >> "$GITHUB_PATH"
+      - name: Install MPFB from Blender Extensions
+        run: |
+          blender --version
+          blender --background --online-mode --command extension sync
+          blender --background --online-mode --command extension install --enable mpfb
+      - name: Download official MakeHuman CC0 system assets
+        run: |
+          mkdir -p /tmp/mh-system
+          curl -fL --retry 2 --connect-timeout 20 --max-time 240 https://files.makehumancommunity.org/asset_packs/makehuman_system_assets/makehuman_system_assets_cc0.zip -o /tmp/mh-system.zip
+          unzip -q /tmp/mh-system.zip -d /tmp/mh-system
+      - name: Assemble and run the combined studio
+        run: |
+          python3 - <<'COMPOSE'
+          from pathlib import Path
+          import textwrap
+          path=Path('.github/workflows/horizon-face-generator.yml')
+          source=path.read_text().split("cat > /tmp/mpfb_test.py <<'PY'\n",1)[1].split('\n          PY\n',1)[0]
+          base=textwrap.dedent(source).split('# Face Generator 002:',1)[0]
+          assert 'def scalp(d):' in base
+          Path('/tmp/mpfb_test.py').write_text(base+'\n')
+          COMPOSE
+          cat >> /tmp/mpfb_test.py <<'IDENTITY'
+          # Controlled A/B material study using the original validated meshes.
+          import textwrap
+          import numpy as np
+          def lab(name):
+              s=(Path.cwd()/'.github/workflows'/(name+'.yml')).read_text()
+              return textwrap.dedent(s.split("cat > /tmp/mpfb_test.py <<'PY'\n",1)[1].split('\n          PY\n',1)[0])
+          def section(name,start,end):
+              s=lab(name);a=s.index(start);b=s.index(end,a+len(start))
+              exec(compile(s[a:b],name+':'+start,'exec'),globals())
+          study_dir=out/'hair-polish-002';study_dir.mkdir(exist_ok=True)
+          def smooth(t):
+              t=np.clip(t,0,1);return t*t*(3-2*t)
+          def save_map(name,pixels,space):
+              h,w=pixels.shape[:2]
+              if pixels.shape[2]==3:
+                  pixels=np.concatenate((pixels,np.ones((h,w,1),dtype=np.float32)),axis=2)
+              pixels=np.ascontiguousarray(np.clip(pixels,0,1),dtype=np.float32)
+              im=bpy.data.images.new(name,width=w,height=h,alpha=True,float_buffer=False)
+              im.colorspace_settings.name=space
+              im.pixels.foreach_set(pixels.ravel())
+              p=study_dir/(name+'.png')
+              im.filepath_raw=str(p);im.file_format='PNG';im.save()
+              assert p.is_file() and p.stat().st_size>0,name
+              loaded=bpy.data.images.load(str(p),check_existing=False)
+              loaded.colorspace_settings.name=space;loaded.pack()
+              return loaded
+          def surface_maps(label,style):
+              # Same UV layout as the established atlas: four card tiles below, scalp above.
+              W=H=2048;half=H//2;tile_w=W//4
+              color=np.zeros((H,W,4),dtype=np.float32)
+              heightmap=np.zeros((H,W),dtype=np.float32)
+              rough=np.full((H,W),.62,dtype=np.float32)
+              rng=np.random.default_rng(1001+sum(ord(c) for c in label))
+              yy,xx=np.mgrid[0:half,0:W]
+              u=(xx+.5)/W;v=(yy+.5)/half
+              phi=u*2*np.pi
+              # Broad, non-periodic tonal breakup layered beneath individual fine fibers.
+              bend=.28*np.sin(v*11+phi*3)+.16*np.sin(v*29+phi*7)
+              fiber=.5+.5*np.sin(2*np.pi*(u*615+bend))
+              fine=.5+.5*np.sin(2*np.pi*(u*937+.13*np.sin(v*19+phi)))
+              clump=.5+.5*np.sin(phi*31+v*21+.55*np.sin(v*13+phi*4))
+              noise=rng.random(u.shape)
+              if style=='braid':
+                  # Short compressed root texture, also sampled by the braid tube UVs.
+                  twist=.5+.5*np.sin(2*np.pi*(u*52+v*15+.15*np.sin(u*41)))
+                  ridges=.55*fiber+.25*fine+.20*twist
+              elif style=='afro':
+                  curls=.5+.5*np.sin(2*np.pi*(u*225+.55*np.sin(v*78+phi*6)))
+                  ridges=.48*fiber+.35*curls+.17*fine
+              else:ridges=.70*fiber+.30*fine
+              tone=.64+.65*ridges+.19*clump+.12*noise
+              base=np.array([.075,.045,.027])
+              color[half:,:,:3]=base[None,None,:]*tone[...,None]
+              # Continuous crown, fine spatial density falloff near the scalp edge.
+              # No large transparent rings; opaque tube UVs remain inside the dense area.
+              start=.71+.19*np.maximum(0,np.cos(phi))**4 if style=='quiff' else .88+.065*np.maximum(0,np.cos(phi))**4
+              density=smooth((1-v)/(1-start))
+              # Randomized fine-scale coverage, spatially correlated with strand direction.
+              threshold=.57*noise+.43*(1-ridges)
+              coverage=smooth((density-threshold+.10)/.20)
+              coverage=np.where(v<start,1.,coverage)
+              coverage*=smooth((1-v)/.014)
+              color[half:,:,3]=coverage
+              heightmap[half:]=ridges*.65+clump*.15
+              rough[half:]=np.clip(.70-.15*ridges+.05*noise,.48,.78)
+              # Ribbon atlas: staggered fibers, varied color and thickness, tapered irregular tips.
+              yy,xx=np.mgrid[0:half,0:tile_w]
+              u=(xx+.5)/tile_w;v=(yy+.5)/half
+              for tile in range(4):
+                  a=np.zeros(u.shape,dtype=np.float32)
+                  rgb=np.zeros((*u.shape,3),dtype=np.float32)
+                  relief=np.zeros(u.shape,dtype=np.float32)
+                  for k in range(106):
+                      root=.028+.944*(k+.5)/106+rng.uniform(-.0035,.0035)
+                      tip=.50+(root-.50)*rng.uniform(.38,.86)+rng.uniform(-.027,.027)
+                      bend=rng.uniform(-.012,.012)*np.sin(v*np.pi*2+rng.uniform(0,6.28))*v
+                      path=root+(tip-root)*v+bend
+                      end=rng.uniform(.66,.999)
+                      width=rng.uniform(.0045,.0092)*(1-.66*v)
+                      d=(u-path)/np.maximum(width,.001)
+                      strand=np.exp(-d*d*1.6)*smooth((end-v)/.032)
+                      value=rng.uniform(.55,1.55)*(.76+.35*v)
+                      rgb+=strand[...,None]*np.array([.092,.057,.033],dtype=np.float32)*value[...,None]
+                      a+=strand
+                      relief=np.maximum(relief,strand*rng.uniform(.55,1.0))
+                  edge=smooth(np.minimum(u,1-u)/.036)
+                  alpha=np.clip(a*.95,0,1)*edge
+                  c=rgb/np.maximum(a[...,None],1e-5)
+                  c=np.where(a[...,None]>1e-5,c,base)
+                  sl=slice(tile*tile_w,(tile+1)*tile_w)
+                  color[:half,sl,:3]=c
+                  color[:half,sl,3]=alpha
+                  heightmap[:half,sl]=relief
+                  rough[:half,sl]=np.clip(.64-.19*relief+.035*rng.random(u.shape),.40,.72)
+              # Bake texture-space micro-normal relief; separately filter each UV island.
+              norm=np.zeros((H,W,3),dtype=np.float32)
+              for ys,xs in [(slice(half,H),slice(0,W))]+[(slice(0,half),slice(i*tile_w,(i+1)*tile_w)) for i in range(4)]:
+                  patch=heightmap[ys,xs]
+                  gy,gx=np.gradient(patch)
+                  nx=-gx*.62;ny=-gy*.32
+                  length=np.sqrt(1+nx*nx+ny*ny)
+                  norm[ys,xs]=np.stack((nx/length*.5+.5,ny/length*.5+.5,.5+.5/length),axis=-1)
+              orm=np.stack((np.ones_like(rough),rough,np.zeros_like(rough)),axis=-1)
+              return (save_map(label+'-albedo',color,'sRGB'),
+                      save_map(label+'-normal',norm,'Non-Color'),
+                      save_map(label+'-orm',orm,'Non-Color'),
+                      {'atlas':[W,H],'scalp_edge_density_mean':float(color[half+int(half*.9):,:,3].mean()),
+                       'roughness_range':[float(rough.min()),float(rough.max())]})
+          def new_material(label,style):
+              albedo,normal,orm,stats=surface_maps(label,style)
+              m=bpy.data.materials.new(label+'_Surface001');m.use_nodes=True
+              m.use_backface_culling=False
+              nt=m.node_tree;nodes=nt.nodes;links=nt.links;b=principal(m)
+              uv=nodes.new('ShaderNodeUVMap');uv.uv_map='UVMap'
+              def texture(im):
+                  t=nodes.new('ShaderNodeTexImage');t.image=im
+                  links.new(uv.outputs['UV'],t.inputs['Vector'])
+                  return t
+              t=texture(albedo);links.new(t.outputs['Color'],b.inputs['Base Color'])
+              links.new(t.outputs['Alpha'],b.inputs['Alpha'])
+              n=texture(normal);nm=nodes.new('ShaderNodeNormalMap');nm.uv_map='UVMap'
+              nm.inputs['Strength'].default_value=.68
+              links.new(n.outputs['Color'],nm.inputs['Color']);links.new(nm.outputs['Normal'],b.inputs['Normal'])
+              packed=texture(orm);sep=nodes.new('ShaderNodeSeparateColor');sep.mode='RGB'
+              links.new(packed.outputs['Color'],sep.inputs['Color'])
+              links.new(sep.outputs['Green'],b.inputs['Roughness'])
+              links.new(sep.outputs['Blue'],b.inputs['Metallic'])
+              scalar(b,'Specular IOR Level',.23 if style=='afro' else .29)
+              scalar(b,'Coat Weight',0)
+              # Cycles directionality is a preview feature; base/normal/roughness are portable.
+              if 'Anisotropic IOR Level' in b.inputs:
+                  scalar(b,'Anisotropic IOR Level',.48 if style=='quiff' else .30)
+                  tan=nodes.new('ShaderNodeTangent');tan.direction_type='UV_MAP';tan.uv_map='UVMap'
+                  if 'Tangent' in b.inputs:links.new(tan.outputs['Tangent'],b.inputs['Tangent'])
+                  scalar(b,'Anisotropic Rotation',.25)
+              return m,stats
+          # Preserve the proven Surface 001 functions for the baseline comparison.
+          surface001=new_material
+          # Reuse the 2K atlas generator, but lower the shine and separate scalp from locks.
+          def polish_materials(label,style):
+              albedo,normal,orm,stats=surface_maps(label+'-polish',style)
+              mats=[]
+              # Three physical surfaces, shared texture atlas, no added texture set per surface.
+              for role in ('scalp','locks','binding'):
+                  m=bpy.data.materials.new(label+'_002_'+role);m.use_nodes=True
+                  m.use_backface_culling=False
+                  nt=m.node_tree;nodes=nt.nodes;links=nt.links;b=principal(m)
+                  uv=nodes.new('ShaderNodeUVMap');uv.uv_map='UVMap'
+                  def texture(im):
+                      t=nodes.new('ShaderNodeTexImage');t.image=im
+                      links.new(uv.outputs['UV'],t.inputs['Vector'])
+                      return t
+                  t=texture(albedo);links.new(t.outputs['Alpha'],b.inputs['Alpha'])
+                  # The root bed must be dark and matte rather than a glossy raised shell.
+                  if role=='scalp':
+                      mix=nodes.new('ShaderNodeMixRGB');mix.blend_type='MULTIPLY'
+                      mix.inputs[0].default_value=1;mix.inputs[2].default_value=(.66,.62,.60,1)
+                      links.new(t.outputs['Color'],mix.inputs[1]);links.new(mix.outputs[0],b.inputs['Base Color'])
+                      scalar(b,'Roughness',.94);scalar(b,'Specular IOR Level',.065)
+                  else:
+                      links.new(t.outputs['Color'],b.inputs['Base Color'])
+                      scalar(b,'Roughness',.77 if style=='quiff' else .87)
+                      scalar(b,'Specular IOR Level',.15 if style=='quiff' else .085)
+                  n=texture(normal);nm=nodes.new('ShaderNodeNormalMap');nm.uv_map='UVMap'
+                  nm.inputs['Strength'].default_value=.30 if role=='scalp' else .46
+                  links.new(n.outputs['Color'],nm.inputs['Color']);links.new(nm.outputs['Normal'],b.inputs['Normal'])
+                  scalar(b,'Metallic',0);scalar(b,'Coat Weight',0)
+                  if role=='locks' and style=='quiff' and 'Anisotropic IOR Level' in b.inputs:
+                      scalar(b,'Anisotropic IOR Level',.20)
+                      tan=nodes.new('ShaderNodeTangent');tan.direction_type='UV_MAP';tan.uv_map='UVMap'
+                      if 'Tangent' in b.inputs:links.new(tan.outputs['Tangent'],b.inputs['Tangent'])
+                      scalar(b,'Anisotropic Rotation',.25)
+                  if role=='binding':
+                      # Solid non-shiny elastic, not hair-colored metal.
+                      for socket in ('Base Color','Alpha','Normal'):
+                          for lk in list(b.inputs[socket].links):links.remove(lk)
+                      b.inputs['Base Color'].default_value=(.018,.015,.013,1)
+                      scalar(b,'Alpha',1);scalar(b,'Roughness',.96);scalar(b,'Specular IOR Level',.05)
+                  mats.append(m)
+              return mats,stats
+          # Instrument each builder with exact source-vertex ranges for future deformation.
+          # The sidecar uses Blender mesh indices; glTF vertex splitting needs an explicit
+          # correspondence pass before a runtime solver can consume it.
+          FILL=r'''
+              old_vertex_count=len(verts)
+              fill_rng=random.Random(spec['seed']+6701)
+              def root_card(path,aa,nn,width,group_name):
+                  start=len(verts)
+                  tile=fill_rng.randrange(4)
+                  for j,(p,anchor,n) in enumerate(zip(path,aa,nn)):
+                      t=j/(len(path)-1)
+                      tang=path[min(j+1,len(path)-1)]-path[max(0,j-1)]
+                      side=n.cross(tang)
+                      if side.length<1e-8:side=n.cross(Vector((1,0,0)))
+                      if side.length<1e-8:side=n.cross(Vector((0,1,0)))
+                      side.normalize()
+                      half=width*(.85+.2*math.sin(math.pi*t))*(1-.83*t**2)
+                      tri,w=anchor
+                      for k in (-1,0,1):
+                          point=p+side*k*half+n*(.00035 if k==0 else 0.)
+                          uv=((tile+.5+k*.48)/4,.002+.494*t)
+                          if label=='02-modern-quiff':vertex(point,tri,w,uv)
+                          else:vertex(point,anchor,uv)
+                      if j:
+                          a=start+(j-1)*3
+                          faces.extend([(a,a+1,a+4,a+3),(a+1,a+2,a+5,a+4)])
+                  motion_ranges.append({'group':group_name,'start_vertex':start,'point_count':len(path),
+                    'vertices_per_point':3,'root_locked_points':len(path),'motion':'fixed_root_fill',
+                    'points_m':[list(p) for p in path]})
+              if label=='10-natural-afro':
+                  # A shorter secondary coil layer between the long exterior locks.
+                  # 96 coils x 15 points x 3 vertices = 4320 extra vertices.
+                  for ring in range(4):
+                      for k in range(24):
+                          ph=2*math.pi*(k+.5*(ring%2)+fill_rng.uniform(-.34,.34))/24
+                          frac=.43+.14*ring+fill_rng.uniform(-.035,.035)
+                          th=hairline(ph)*frac
+                          p,n,tri,w=sample_surface(ray_direction(ph,th))
+                          path,aa,nn=curl_lock(p+n*.002,n,(tri,w),fill_rng.uniform(.0026,.0045),
+                               fill_rng.uniform(1.4,2.2),fill_rng.uniform(.012,.020),
+                               Vector((math.sin(ph),-math.cos(ph),0))*.002,fill_rng.uniform(0,6.28))
+                          take=[round(i*26/14) for i in range(15)]
+                          root_card([path[i] for i in take],[aa[i] for i in take],[nn[i] for i in take],
+                                    fill_rng.uniform(.0019,.0030),'undercoil_%03d'%len(motion_ranges))
+              else:
+                  # Root fill follows the actual scalp, not an additional solid shell.
+                  # The quiff receives combed short locks on the sides/back; braid fill is
+                  # concentrated at temples and nape, keeping the crown's parting visible.
+                  nr=6 if label=='02-modern-quiff' else 4
+                  for ring in range(nr):
+                      for k in range(42):
+                          ph=2*math.pi*(k+.5*(ring%2)+fill_rng.uniform(-.32,.32))/42
+                          if label=='03-tied-braids' and math.cos(ph)>.35:continue
+                          frac=(.43+.077*ring if label=='02-modern-quiff' else .68+.072*ring)+fill_rng.uniform(-.023,.023)
+                          d=ray_direction(ph,hairline(ph)*frac)
+                          flow=Vector((.17,1,-.32)) if label=='02-modern-quiff' else Vector((0,.55,-.70))
+                          flow-=d*flow.dot(d)
+                          if flow.length<1e-6:flow=Vector((1,0,0))-d*d.x
+                          flow.normalize()
+                          travel=fill_rng.uniform(.065,.16) if label=='02-modern-quiff' else fill_rng.uniform(.035,.088)
+                          path=[];aa=[];nn=[]
+                          for j in range(7):
+                              t=j/6
+                              q=(d+flow*travel*t).normalized()
+                              theta=math.acos(max(-1,min(1,q.z)));phi=math.atan2(q.x,-q.y)
+                              theta=min(theta,hairline(phi)-.008)
+                              p,n,tri,w=scalp(ray_direction(phi,theta))
+                              if label=='02-modern-quiff':
+                                  h=shell_height(phi,theta,spec)+.0007+.0017*math.sin(math.pi*t)
+                              else:
+                                  h=.0013+.0012*math.sin(math.pi*t)
+                              path.append(p+n*h);aa.append((tri,w));nn.append(n)
+                          root_card(path,aa,nn,fill_rng.uniform(.0012,.0024),'rootfill_%03d'%len(motion_ranges))
+              assert old_vertex_count<len(verts)<35000,(label,old_vertex_count,len(verts))
+          '''
+          def build_instrumented(module,label):
+              src=lab(module)
+              a=src.index('W=H=1024');b=src.index('def export_crop',a)
+              chunk=src[a:b]
+              def replace_once(old,new):
+                  nonlocal chunk
+                  assert chunk.count(old)==1,(module,old,chunk.count(old))
+                  chunk=chunk.replace(old,new,1)
+              # Track physical card/braid ranges at their creation, not via proximity guesses.
+              replace_once('    rng=random.Random(spec[\'seed\'])','    rng=random.Random(spec[\'seed\'])\n    motion_ranges=[]')
+              if label=='02-modern-quiff':
+                  replace_once('        cards[kind]+=1',"""        motion_ranges.append({'group':'quiff_%03d'%len(motion_ranges),'start_vertex':start,
+                    'point_count':len(path),'vertices_per_point':3,
+                    'root_locked_points':len(path) if kind=='transition' else max(2,len(path)//2),
+                    'motion':'fixed' if kind=='transition' else 'soft_tip',
+                    'points_m':[list(p) for p in path]})
+                  cards[kind]+=1""")
+                  base_expr='base_vertices'
+                  band_expr='None'
+              elif label=='03-tied-braids':
+                  replace_once("        foundation(braid=True)","        foundation(braid=True)\n        base_vertices=len(verts)")
+                  replace_once("                tube(path,mapping,.00203,.00205,2*math.pi*strand/3,14.5,sides=6)", """                motion_start=len(verts)
+                          tube(path,mapping,.00203,.00205,2*math.pi*strand/3,14.5,sides=6)
+                          motion_ranges.append({'group':'braid_%02d'%row,'start_vertex':motion_start,
+                            'point_count':len(path),'vertices_per_point':6,'root_locked_points':free_start,
+                            'motion':'weighted_tail','points_m':[list(p) for p in path]})""")
+                  replace_once("        tube(ring,ringmap,.0018,sides=6,band=True)","        band_start=len(verts)\n        tube(ring,ringmap,.0018,sides=6,band=True)\n        band_end=len(verts)")
+                  base_expr='base_vertices'
+                  band_expr='[band_start,band_end]'
+              else:
+                  replace_once("        cap('afro')","        cap('afro')\n        base_vertices=len(verts)")
+                  replace_once("                ribbon(path,aa,nn,rng.uniform(.0020,.0032),rng.randrange(4))", """                motion_start=len(verts)
+                          ribbon(path,aa,nn,rng.uniform(.0020,.0032),rng.randrange(4))
+                          motion_ranges.append({'group':'afro_%03d'%len(groups),'start_vertex':motion_start,
+                            'point_count':len(path),'vertices_per_point':3,'root_locked_points':2,
+                            'motion':'spring_tip','points_m':[list(p) for p in path]})""")
+                  base_expr='base_vertices'
+                  band_expr='None'
+              replace_once("    mesh_h=bpy.data.meshes.new(label+'_Mesh')",FILL+"\n    mesh_h=bpy.data.meshes.new(label+'_Mesh')")
+              # Preserve all original morph transfer logic; add an indexed sidecar afterwards.
+              before_return="    return hair,"
+              assert chunk.count(before_return)==1
+              metadata="""    motion_meta={'source_mesh':hair.name,'index_space':'Blender source vertex order, not GLB vertex order',
+                'vertex_count':len(verts),'base_vertices':%s,'binding_range':%s,
+                'original_vertices':old_vertex_count,'fill_vertices':len(verts)-old_vertex_count,
+                'groups':motion_ranges,'unlisted_vertices':'fixed','space':'head-local meters',
+                'runtime':'not implemented; map source vertices to glTF/Godot before using ranges'}
+              used=set()
+              for record in motion_ranges:
+                  start=record['start_vertex'];count=record['point_count']*record['vertices_per_point']
+                  assert 0<=start<start+count<=len(verts) and not any(i in used for i in range(start,start+count))
+                  used.update(range(start,start+count))
+                  assert 1<=record['root_locked_points']<=record['point_count']
+              (study_dir/(label+'-living-hair.json')).write_text(json.dumps(motion_meta,separators=(',',':')))
+          """%(base_expr,band_expr)
+              chunk=chunk.replace(before_return,metadata+before_return,1)
+              exec(compile(chunk,module+':polish-builder','exec'),globals())
+              return build_crop(label,specs[label])
+          # Fixed lighting and identity for comparison against Surface 001.
+          for obj in hair_library.values():obj.hide_render=True;obj.hide_set(True)
+          cam.data.ortho_scale=height*.245
+          target=target+Vector((0,0,-.025))
+          scene.render.resolution_x=640;scene.render.resolution_y=640
+          scene.cycles.samples=28;scene.cycles.use_denoising=True
+          reports={};hair_objects=[]
+          for module,label,style in [
+           ('horizon-mpfb2','02-modern-quiff','quiff'),
+           ('horizon-hair-long','03-tied-braids','braid'),
+           ('horizon-hair-final-four','10-natural-afro','afro')]:
+              apply_recipe({})
+              section(module,'W=H=1024','def export_crop')
+              old,old_report=build_crop(label,specs[label])
+              objects.append(old)
+              old_mat,_=surface001(label+'-baseline',style)
+              old.data.materials[0]=old_mat
+              apply_recipe(star)
+              for deg in (0,40,90,180):render_angle(label+'-before',deg)
+              old.hide_render=True;old.hide_set(True)
+              apply_recipe({})
+              hair,report=build_instrumented(module,label)
+              objects.append(hair);hair_objects.append(hair)
+              meta=json.loads((study_dir/(label+'-living-hair.json')).read_text())
+              assert meta['original_vertices']==old_report['vertices']
+              mats,stats=polish_materials(label,style)
+              hair.data.materials.clear()
+              for m in mats:hair.data.materials.append(m)
+              for poly in hair.data.polygons:
+                  if all(v<meta['base_vertices'] for v in poly.vertices):
+                      poly.material_index=0
+                  elif meta['binding_range'] and all(meta['binding_range'][0]<=v<meta['binding_range'][1] for v in poly.vertices):
+                      poly.material_index=2
+                  else:poly.material_index=1
+              apply_recipe(star)
+              for deg in (0,40,90,180):render_angle(label+'-after',deg)
+              # Existing exporter assumes every material has a baseColorTexture; elastic
+              # is deliberately solid, so allow the solid exception only for that material.
+              src=lab(module);a=src.index('def export_crop(hair,label):');b=src.index('for obj in hair_library.values():',a)
+              exporter=src[a:b].replace("assert m.get('pbrMetallicRoughness',{}).get('baseColorTexture')",
+                  "assert m.get('pbrMetallicRoughness',{}).get('baseColorTexture') or m.get('name','').endswith('_binding')")
+              exec(compile(exporter,module+':export','exec'),globals())
+              size=export_crop(hair,label+'-polish002')
+              report.update({'original_vertices':meta['original_vertices'],'fill_vertices':meta['fill_vertices'],
+                'materials':len(set(p.material_index for p in hair.data.polygons)),
+                'motion_ranges':len(meta['groups']),'glb_bytes':size,'physics_implemented':False})
+              reports[label]=report
+              print('HORIZON_HAIR_POLISH_VARIANT',label,json.dumps(report),flush=True)
+              hair.hide_render=True;hair.hide_set(True)
+          hair_objects[0].hide_render=False;hair_objects[0].hide_set(False)
+          audit={'variants':reports,'scope':'Hair Polish 002 A/B against Surface 001; added root geometry and separated matte scalp/locks/elastic. Living Hair sidecars use exact Blender vertex ranges; glTF remapping, spring solver, Godot integration and mobile performance remain untested.'}
+          (study_dir/'polish-audit.json').write_text(json.dumps(audit,indent=2))
+          print('HORIZON_HAIR_POLISH_002',json.dumps(audit),flush=True)
+          bpy.ops.file.pack_all()
+          bpy.ops.wm.save_as_mainfile(filepath=str(study_dir/'horizon-hair-polish-002.blend'))
+          IDENTITY
+          python3 -m py_compile /tmp/mpfb_test.py
+          blender --background --python-exit-code 1 --python /tmp/mpfb_test.py
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: horizon-hair-polish-002-review
+          path: review/hair-polish-002/
+          if-no-files-found: warn
+          retention-days: 7
