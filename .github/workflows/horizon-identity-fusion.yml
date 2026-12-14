@@ -54,7 +54,14 @@ jobs:
           import textwrap
           def lab(name):
               s=(Path.cwd()/'.github/workflows'/(name+'.yml')).read_text()
-              return textwrap.dedent(s.split("cat > /tmp/mpfb_test.py <<'PY'\n",1)[1].split('\n          PY\n',1)[0])
+              # Recognize both standalone and modular workflow heredocs by exact line.
+              lines=s.splitlines()
+              for opener,closer in (("          cat >> /tmp/mpfb_test.py <<'IDENTITY'","          IDENTITY"),("          cat > /tmp/mpfb_test.py <<'PY'","          PY")):
+                  if opener in lines:
+                      start=lines.index(opener)+1
+                      end=lines.index(closer,start)
+                      return textwrap.dedent('\n'.join(lines[start:end]))+'\n'
+              raise RuntimeError('No supported Python heredoc in '+name)
           def section(name,start,end):
               s=lab(name)
               a=s.index(start);b=s.index(end,a+len(start))
