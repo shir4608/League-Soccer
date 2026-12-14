@@ -132,7 +132,7 @@ jobs:
                       d=(u-path)/np.maximum(width,.001)
                       strand=np.exp(-d*d*1.6)*smooth((end-v)/.032)
                       value=rng.uniform(.55,1.55)*(.76+.35*v)
-                      rgb+=strand[...,None]*np.array([.092,.057,.033],dtype=np.float32)*value
+                      rgb+=strand[...,None]*np.array([.092,.057,.033],dtype=np.float32)*value[...,None]
                       a+=strand
                       relief=np.maximum(relief,strand*rng.uniform(.55,1.0))
                   edge=smooth(np.minimum(u,1-u)/.036)
