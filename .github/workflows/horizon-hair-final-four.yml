@@ -1,0 +1,1190 @@
+name: Horizon Hair DNA 007 - Slick Afro Mullet and Bun
+on:
+  push:
+    branches: [horizon-blender-lab]
+    paths: ['.github/workflows/horizon-hair-final-four.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  mpfb:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 100
+    steps:
+      - name: Install official Blender 4.2 LTS
+        run: |
+          mkdir -p review
+          archive=blender-4.2.3-linux-x64.tar.xz
+          downloaded=0
+          for base in https://mirror.blender.org/release/Blender4.2 https://download.blender.org/release/Blender4.2 https://ftp.blender.org/release/Blender4.2 https://mirror.nju.edu.cn/blender/blender-release/Blender4.2; do
+            echo "Trying Blender source: $base"
+            rm -f /tmp/blender.tar.xz
+            if curl -fL --retry 1 --connect-timeout 20 --max-time 240 "$base/$archive" -o /tmp/blender.tar.xz && test "$(stat -c%s /tmp/blender.tar.xz)" = 351870156 && xz -t /tmp/blender.tar.xz; then
+              downloaded=1
+              break
+            fi
+          done
+          test "$downloaded" = 1 || { echo "::error::All Blender download sources failed"; exit 1; }
+          tar -xf /tmp/blender.tar.xz -C /tmp
+          echo "/tmp/blender-4.2.3-linux-x64" >> "$GITHUB_PATH"
+      - name: Install MPFB from Blender Extensions
+        run: |
+          blender --version
+          blender --background --online-mode --command extension sync
+          blender --background --online-mode --command extension install --enable mpfb
+      - name: Download official MakeHuman CC0 system assets
+        run: |
+          mkdir -p /tmp/mh-system
+          curl -fL --retry 2 --connect-timeout 20 --max-time 240 https://files.makehumancommunity.org/asset_packs/makehuman_system_assets/makehuman_system_assets_cc0.zip -o /tmp/mh-system.zip
+          unzip -q /tmp/mh-system.zip -d /tmp/mh-system
+      - name: Build and validate editable Horizon face
+        run: |
+          cat > /tmp/mpfb_test.py <<'PY'
+          import bpy, sys, importlib, os, json, math
+          from pathlib import Path
+          from mathutils import Vector
+          out=Path.cwd()/'review'
+          addons=bpy.context.preferences.addons
+          enabled=[a.module for a in addons if a.module.endswith('.mpfb') or a.module=='mpfb']
+          if not enabled:
+              for key in ('bl_ext.blender_org.mpfb','mpfb'):
+                  try:
+                      bpy.ops.preferences.addon_enable(module=key)
+                      if key in addons:break
+                  except Exception as e:print(key,str(e))
+          def resolve(s,k):
+              for n in tuple(sys.modules):
+                  if n.endswith(s):
+                      return getattr(importlib.import_module(n),k)
+              raise RuntimeError('Missing MPFB API: '+s)
+          H=resolve('mpfb.services.humanservice','HumanService')
+          T=resolve('mpfb.services.targetservice','TargetService')
+          L=resolve('mpfb.services.locationservice','LocationService')
+          P=resolve('mpfb.entities.objectproperties','HumanObjectProperties')
+          bpy.ops.object.select_all(action='SELECT')
+          bpy.ops.object.delete(use_global=False)
+          human=H.create_human()
+          P.set_value('gender',1.0,entity_reference=human)
+          P.set_value('age',0.5,entity_reference=human)
+          T.reapply_macro_details(human)
+          macro_weights={k.name:k.value for k in human.data.shape_keys.key_blocks if k.name.startswith('$') and abs(k.value)>0.001}
+          print('HORIZON_MACRO_WEIGHTS',json.dumps(macro_weights))
+          root=L.get_mpfb_data('targets')
+          applied=[]
+          for name,value in [('nose-volume-incr',.35),('nose-scale-horiz-incr',.45)]:
+              path=os.path.join(root,'nose',name+'.target.gz')
+              assert os.path.isfile(path),path
+              T.load_target(human,path,weight=value)
+              applied.append([name,value])
+          bpy.context.view_layer.update()
+          report={'blender':bpy.app.version_string,'generator':H.__module__,'vertices':len(human.data.vertices),'morphs':applied,'shape_keys':[k.name for k in human.data.shape_keys.key_blocks] if human.data.shape_keys else []}
+          assert report['vertices']>10000
+          # Save the genuine editable MPFB asset, separate from the game.
+          bpy.ops.wm.save_as_mainfile(filepath=str(out/'mpfb-donor.blend'))
+          (out/'report.json').write_text(json.dumps(report,indent=2))
+          print(json.dumps(report,indent=2))
+          # Render a face study using the evaluated MPFB mesh.
+          # Hide helper vertices by masking non-body groups when present.
+          scene=bpy.context.scene
+          scene.render.engine='CYCLES'
+          scene.cycles.device='CPU'
+          scene.cycles.samples=48
+          scene.cycles.use_denoising=False
+          scene.render.resolution_x=720
+          scene.render.resolution_y=720
+          scene.render.resolution_percentage=100
+          scene.world=bpy.data.worlds.new('Studio')
+          scene.world.use_nodes=True
+          scene.world.node_tree.nodes['Background'].inputs[1].default_value=.45
+          dg=bpy.context.evaluated_depsgraph_get()
+          ev=human.evaluated_get(dg)
+          pts=[ev.matrix_world@v.co for v in ev.data.vertices]
+          lo=Vector(tuple(min(p[i] for p in pts) for i in range(3)))
+          hi=Vector(tuple(max(p[i] for p in pts) for i in range(3)))
+          height=hi.z-lo.z
+          target=Vector(((lo.x+hi.x)/2,(lo.y+hi.y)/2,hi.z-height*.075))
+          def aim(o,p):o.rotation_euler=(p-o.location).to_track_quat('-Z','Y').to_euler()
+          for offset,power in [((-1,-2,1),350),((1,-1,.6),170),((0,1,1),250)]:
+              d=bpy.data.lights.new('Studio','AREA');d.energy=power*height**2;d.size=height
+              o=bpy.data.objects.new('Studio',d);scene.collection.objects.link(o);o.location=target+Vector(offset)*height;aim(o,target)
+          cam=bpy.data.objects.new('Camera',bpy.data.cameras.new('Camera'))
+          scene.collection.objects.link(cam);scene.camera=cam;cam.data.type='ORTHO';cam.data.ortho_scale=height*.24
+          for deg in (0,40,90):
+              a=math.radians(deg);cam.location=target+Vector((math.sin(a),-math.cos(a),.03))*height*2
+              aim(cam,target);scene.render.filepath=str(out/f'face-{deg}.png')
+              bpy.ops.render.render(write_still=True)
+          # Build a standalone face donor without altering the source human or game rig.
+          # Discover genuine installed MPFB targets; use paired controls when available.
+          import re, struct
+          from collections import defaultdict
+          root=Path(root)
+          regions={
+              'Head': ('head',), 'Chin': ('chin',), 'Jaw': ('jaw',),
+              'Cheeks': ('cheek','cheeks'), 'Eyes': ('eye','eyes'),
+              'Brows': ('eyebrow','eyebrows','brow','brows'),
+              'Nose': ('nose',), 'Mouth': ('mouth','lips','lip'),
+              'Ears': ('ear','ears')
+          }
+          inventory=defaultdict(dict)
+          for p in sorted(root.rglob('*')):
+              if not p.is_file() or not p.name.endswith(('.target','.target.gz')): continue
+              stem=p.name.split('.target')[0]
+              inventory[p.parent.name.lower()][stem]=p
+          (out/'target-inventory.json').write_text(json.dumps({k:sorted(v) for k,v in inventory.items()},indent=2))
+          controls=[]
+          selected={}
+          for region, aliases in regions.items():
+              files={}
+              for alias in aliases: files.update(inventory.get(alias,{}))
+              axes=defaultdict(dict)
+              for name,p in files.items():
+                  m=re.match(r'^(.*)-(incr|decr)$',name)
+                  if not m: continue
+                  axis,direction=m.groups()
+                  # Prefer bilateral targets for the first face editor.
+                  if re.search(r'(^|-)(l|r|left|right)(-|$)',axis): continue
+                  axes[axis][direction]=name
+              ranked=sorted(axes,key=lambda a:(len(axes[a])!=2, not any(q in a for q in ('width','height','scale','volume','depth','angle','shape','size')),a))
+              for axis in ranked[:4]:
+                  sides=axes[axis]
+                  controls.append({'region':region,'id':axis,'label':axis.replace('-',' ').title(),
+                                   'negative':sides.get('decr'),'positive':sides.get('incr'),
+                                   'min':-1 if 'decr' in sides else 0,'max':1 if 'incr' in sides else 0})
+                  for n in sides.values(): selected[n]=files[n]
+          # Ensure the two previously proven targets are included even if not ranked.
+          for n,v in applied:
+              p=root/'nose'/(n+'.target.gz')
+              if n not in selected:
+                  selected[n]=p
+                  controls.append({'region':'Nose','id':n,'label':n.replace('-',' ').title(),'negative':None,'positive':n,'min':0,'max':1})
+          # Curated bilateral controls from the actual v1 target inventory.
+          # Combine left/right target deltas into one slider; asymmetry remains separate.
+          def add_control(region, label, ident, negs, poss, folder):
+              names=[]
+              for direction, sources in [('decr',negs),('incr',poss)]:
+                  if not sources:
+                      names.append(None); continue
+                  files=inventory[folder]
+                  assert all(n in files for n in sources),(folder,sources)
+                  alias='horizon-'+ident+'-'+direction
+                  for n in sources:
+                      if human.data.shape_keys.key_blocks.get(n) is None:
+                          T.load_target(human,str(files[n]),weight=0.0)
+                      human.data.shape_keys.key_blocks[n].value=0.0
+                  keys=human.data.shape_keys.key_blocks
+                  dst=human.shape_key_add(name=alias,from_mix=False)
+                  basis=keys[0]
+                  for i in range(len(basis.data)):
+                      delta=Vector((0,0,0))
+                      for n in sources:
+                          k=keys[n]; delta+=k.data[i].co-k.relative_key.data[i].co
+                      dst.data[i].co=basis.data[i].co+delta
+                  dst.value=0
+                  selected[alias]=None
+                  names.append(alias)
+              controls.append({'region':region,'id':ident,'label':label,'negative':names[0],'positive':names[1],
+                               'min':-1 if names[0] else 0,'max':1 if names[1] else 0})
+          def pair(region,label,axis,folder,negative='decr',positive='incr'):
+              add_control(region,label,axis,['l-'+axis+'-'+negative,'r-'+axis+'-'+negative],
+                          ['l-'+axis+'-'+positive,'r-'+axis+'-'+positive],folder)
+          for label,axis in [('Cheekbones','cheek-bones'),('Cheek fullness','cheek-volume'),('Inner cheeks','cheek-inner')]:
+              pair('Cheeks',label,axis,'cheek')
+          pair('Eyes','Eye size','eye-scale','eyes')
+          pair('Eyes','Eye opening','eye-height1','eyes')
+          pair('Eyes','Lower eyelid','eye-height2','eyes')
+          pair('Eyes','Upper eyelid','eye-height3','eyes')
+          pair('Eyes','Eye spacing','eye-trans','eyes','in','out')
+          # Eye vertical placement uses a distinct ID.
+          add_control('Eyes','Eye height','eye-vertical',['l-eye-trans-down','r-eye-trans-down'],['l-eye-trans-up','r-eye-trans-up'],'eyes')
+          add_control('Brows','Brow height','brow-height',['eyebrows-trans-down'],['eyebrows-trans-up'],'eyebrows')
+          add_control('Brows','Brow angle','brow-angle',['eyebrows-angle-down'],['eyebrows-angle-up'],'eyebrows')
+          add_control('Brows','Brow depth','brow-depth',['eyebrows-trans-backward'],['eyebrows-trans-forward'],'eyebrows')
+          for label,axis in [('Ear size','ear-scale'),('Ear height','ear-scale-vert'),('Earlobe','ear-lobe'),('Ear projection','ear-wing')]:
+              pair('Ears',label,axis,'ears')
+          for i in (1,2,3):
+              add_control('Jaw','Jaw asymmetry '+str(i),'jaw-asym-'+str(i),['asym-jaw-'+str(i)+'-l'],['asym-jaw-'+str(i)+'-r'],'asym')
+          for group, count in [('eye',2),('nose',2),('mouth',1),('cheek',1)]:
+              for i in range(1,count+1):
+                  add_control('Asymmetry',group.title()+' '+str(i),'asym-'+group+'-'+str(i),
+                              ['asym-'+group+'-'+str(i)+'-l'],['asym-'+group+'-'+str(i)+'-r'],'asym')
+          # Expand from the verified installed target inventory, not invented target filenames.
+          for region,label,ident,folder,neg,pos in [
+           ('Brows','Forehead projection','forehead-projection','forehead','forehead-trans-backward','forehead-trans-forward'),
+           ('Brows','Temple contour','forehead-temple','forehead','forehead-temple-decr','forehead-temple-incr'),
+           ('Nose','Bridge profile','nose-bridge-curve','nose','nose-curve-concave','nose-curve-convex'),
+           ('Nose','Bridge hump','nose-hump','nose','nose-hump-decr','nose-hump-incr'),
+           ('Nose','Upper bridge width','nose-width1','nose','nose-width1-decr','nose-width1-incr'),
+           ('Nose','Middle bridge width','nose-width2','nose','nose-width2-decr','nose-width2-incr'),
+           ('Nose','Lower nose width','nose-width3','nose','nose-width3-decr','nose-width3-incr'),
+           ('Nose','Tip elevation','nose-tip-elevation','nose','nose-point-down','nose-point-up'),
+           ('Jaw','Jaw drop','chin-jaw-drop','chin','chin-jaw-drop-decr','chin-jaw-drop-incr'),
+           ('Jaw','Chin projection','chin-prognathism','chin','chin-prognathism-decr','chin-prognathism-incr'),
+           ('Mouth','Upper lip fullness','mouth-upperlip-volume','mouth','mouth-upperlip-volume-decr','mouth-upperlip-volume-incr'),
+           ('Mouth','Mouth width','mouth-scale-horiz','mouth','mouth-scale-horiz-decr','mouth-scale-horiz-incr')]:
+              add_control(region,label,ident,[neg],[pos],folder)
+          # Two original localized sculpt fields, with compact support and smooth falloff.
+          # MPFB local coordinates: X lateral, -Y anterior, Z vertical, meters.
+          source_keys=human.data.shape_keys.key_blocks
+          basis_local=source_keys[0]
+          phenotype=[v.co.copy() for v in basis_local.data]
+          for k in list(source_keys)[1:]:
+              if k.name in selected or k.mute or abs(k.value)<1e-8: continue
+              for i,p in enumerate(phenotype): p+=(k.data[i].co-k.relative_key.data[i].co)*k.value
+          def falloff(p,c,r):
+              t=sum(((p[j]-c[j])/r[j])**2 for j in range(3))
+              return max(0,1-t)**2
+          for ident,label,region,center,radius,amplitude in [
+           ('orbital-ridge','Orbital ridge','Brows',(.036,-.140,1.638),(.036,.042,.021),(0,-.005,0)),
+           ('mandible-angle','Mandible angle','Jaw',(.057,-.066,1.550),(.033,.075,.040),(.006,-.001,-.003))]:
+              names=[]
+              for sign,suffix in [(-1,'decr'),(1,'incr')]:
+                  name='horizon-'+ident+'-'+suffix
+                  k=human.shape_key_add(name=name,from_mix=False)
+                  changed=0
+                  for i,p in enumerate(phenotype):
+                      q=Vector((abs(p.x),p.y,p.z));w=falloff(q,center,radius)
+                      d=Vector((amplitude[0]*(1 if p.x>=0 else -1),amplitude[1],amplitude[2]))*w*sign
+                      k.data[i].co=basis_local.data[i].co+d
+                      if d.length>1e-5: changed+=1
+                  assert changed>10,(ident,changed)
+                  k.value=0;selected[name]=None;names.append(name)
+              controls.append({'region':region,'id':ident,'label':label,'negative':names[0],'positive':names[1],'min':-1,'max':1})
+          assert len(selected)>=12, f'Insufficient facial targets: {len(selected)}'
+          for name,p in selected.items():
+              if human.data.shape_keys.key_blocks.get(name) is None:
+                  T.load_target(human,str(p),weight=0.0)
+              assert human.data.shape_keys.key_blocks.get(name) is not None, name
+          keys=human.data.shape_keys.key_blocks
+          basis=keys[0]
+          # Freeze the donor's macro phenotype, retain individual face deltas.
+          for name in selected: keys[name].value=0.0
+          base=[v.co.copy() for v in basis.data]
+          for k in list(keys)[1:]:
+              if k.name in selected or k.mute or abs(k.value)<1e-8: continue
+              ref=k.relative_key
+              for i in range(len(base)): base[i]+=(k.data[i].co-ref.data[i].co)*k.value
+          body_group=human.vertex_groups.get('body')
+          assert body_group is not None,'MPFB body group missing'
+          body={v.index for v in human.data.vertices if any(g.group==body_group.index and g.weight>0 for g in v.groups)}
+          assert len(body)>1000
+          zmin=min(base[i].z for i in body); zmax=max(base[i].z for i in body)
+          cut=zmin+(zmax-zmin)*.82
+          # Select complete skin polygons above the provisional neck cut; no helper geometry.
+          source_faces=[p for p in human.data.polygons if all(i in body and base[i].z>=cut for i in p.vertices)]
+          ids=sorted({i for p in source_faces for i in p.vertices})
+          assert 500<len(ids)<len(body), f'Unexpected head vertex count: {len(ids)}'
+          remap={v:i for i,v in enumerate(ids)}
+          mesh=bpy.data.meshes.new('HorizonFaceMesh')
+          mesh.from_pydata([base[i] for i in ids],[],[[remap[i] for i in p.vertices] for p in source_faces])
+          mesh.update()
+          head=bpy.data.objects.new('HorizonFace',mesh)
+          bpy.context.collection.objects.link(head)
+          head.matrix_world=human.matrix_world.copy()
+          for p in mesh.polygons: p.use_smooth=True
+          # Preserve source UVs for future skin textures.
+          src_uv=human.data.uv_layers.active
+          if src_uv:
+              uv=mesh.uv_layers.new(name='UVMap')
+              for dst,src in zip(mesh.polygons,source_faces):
+                  for dl,sl in zip(dst.loop_indices,src.loop_indices): uv.data[dl].uv=src_uv.data[sl].uv
+          mat=bpy.data.materials.new('Horizon Skin Study');mat.use_nodes=True
+          bsdf=mat.node_tree.nodes.get('Principled BSDF')
+          bsdf.inputs['Base Color'].default_value=(.48,.28,.19,1)
+          bsdf.inputs['Roughness'].default_value=.62
+          mesh.materials.append(mat)
+          head.shape_key_add(name='Basis')
+          exported=[]
+          for name in selected:
+              k=keys[name];ref=k.relative_key
+              deltas=[k.data[i].co-ref.data[i].co for i in ids]
+              if max(d.length for d in deltas)<1e-6: continue
+              dst=head.shape_key_add(name=name)
+              for j,d in enumerate(deltas): dst.data[j].co=base[ids[j]]+d
+              dst.slider_min=0;dst.slider_max=1;dst.value=0
+              exported.append(name)
+          assert len(exported)>=12, f'Only {len(exported)} nonempty head morphs'
+          for c in controls:
+              for side in ('negative','positive'):
+                  if c[side] not in exported: c[side]=None
+              c['min']=-1 if c['negative'] else 0
+              c['max']=1 if c['positive'] else 0
+          controls=[c for c in controls if c['negative'] or c['positive']]
+          assert len({c['region'] for c in controls})>=9,'Too few facial regions'
+          defaults={n:v for n,v in applied if n in exported}
+          for n,v in defaults.items(): head.data.shape_keys.key_blocks[n].value=v
+          # Create renderable eyes using the original MPFB eye helper bounds.
+          # All head morphs also carry eye placement deltas, preserving runtime alignment.
+          def eye_material(name,color,rough):
+              m=bpy.data.materials.new(name);m.use_nodes=True
+              b=m.node_tree.nodes.get('Principled BSDF')
+              b.inputs['Base Color'].default_value=(*color,1)
+              b.inputs['Roughness'].default_value=rough
+              return m
+          eye_mats=[eye_material('Sclera',(.76,.71,.64),.28),
+                    eye_material('Iris outer',(.055,.035,.018),.25),
+                    eye_material('Iris',(.14,.075,.028),.24),
+                    eye_material('Pupil',(.008,.006,.004),.20)]
+          eyes=[]
+          for side in ('l','r'):
+              group=human.vertex_groups.get('helper-'+side+'-eye')
+              assert group is not None, 'Missing MPFB eye helper '+side
+              vids=[v.index for v in human.data.vertices if any(g.group==group.index and g.weight>0 for g in v.groups)]
+              assert len(vids)>20,('Eye helper count',side,len(vids))
+              def bounds_center_radius(pts):
+                  lo=Vector(tuple(min(p[j] for p in pts) for j in range(3)))
+                  hi=Vector(tuple(max(p[j] for p in pts) for j in range(3)))
+                  return (lo+hi)*.5,(hi-lo).length/(2*math.sqrt(3))
+              center,radius=bounds_center_radius([base[i] for i in vids])
+              assert .004<radius<.05,(side,radius)
+              bpy.ops.mesh.primitive_uv_sphere_add(segments=48,ring_count=40,radius=radius)
+              eye=bpy.context.object;eye.name='HorizonEye_'+side
+              # Rotate polar axis towards face front (-Y); bake sphere geometry in human space.
+              from mathutils import Matrix
+              rot=Matrix.Rotation(math.pi/2,3,'X')
+              for v in eye.data.vertices: v.co=rot@v.co+center
+              eye.matrix_world=human.matrix_world.copy()
+              for m in eye_mats: eye.data.materials.append(m)
+              for p in eye.data.polygons:
+                  p.use_smooth=True
+                  normal=(p.center-center).normalized()
+                  forward=-normal.y
+                  p.material_index=3 if forward>.978 else 2 if forward>.910 else 1 if forward>.875 else 0
+              eye.shape_key_add(name='Basis')
+              for name in exported:
+                  k=keys[name];ref=k.relative_key
+                  changed=[base[i]+k.data[i].co-ref.data[i].co for i in vids]
+                  c2,r2=bounds_center_radius(changed)
+                  dst=eye.shape_key_add(name=name)
+                  for j,v in enumerate(eye.data.vertices):
+                      dst.data[j].co=c2+(v.co-center)*(r2/radius)
+                  dst.value=defaults.get(name,0)
+              eyes.append(eye)
+              print('HORIZON_EYE',side,len(vids),list(center),radius)
+          # Official CC0 assets; keep the complete basemesh as the fitting source.
+          assetroot=Path('/tmp/mh-system')
+          def locate(stem,extension):
+              paths=sorted(assetroot.rglob(stem+extension))
+              assert paths, ('Missing official asset',stem,extension)
+              return paths[0]
+          skin_path=locate('middleage_caucasian_male','.mhmat')
+          H.set_character_skin(str(skin_path),human,skin_type='GAMEENGINE',material_instances=False)
+          assert len(human.data.materials)>0,'Skin import failed'
+          mesh.materials.clear()
+          mesh.materials.append(human.data.materials[0])
+          # Keep only genuine source textures, no replacement procedural hair cap.
+          accessories=[]
+          asset_records=[]
+          fitting_sources=[]
+          C=resolve('mpfb.services.clothesservice','ClothesService')
+          Mhclo=resolve('mpfb.entities.clothes.mhclo','Mhclo')
+          for stem,kind in [('short02','Hair'),('eyebrow002','Eyebrows'),('eyelashes01','Eyelashes')]:
+              p=locate(stem,'.mhclo')
+              obj=H.add_mhclo_asset(str(p),human,asset_type=kind,subdiv_levels=0,material_type='GAMEENGINE',set_up_rigging=False)
+              assert obj and obj.type=='MESH' and len(obj.data.vertices)>0
+              accessories.append(obj)
+              mapping=Mhclo()
+              mapping.load(str(p))
+              mapping.clothes=obj
+              assert len(mapping.verts)==len(obj.data.vertices),(stem,len(mapping.verts),len(obj.data.vertices))
+              fitting_sources.append((obj,mapping))
+              asset_records.append({'name':stem,'type':kind,'license':'CC0','author':'makehuman_system','source':'https://static.makehumancommunity.org/assets/assetpacks/makehuman_system_assets.html'})
+          # Evaluate the official fitter for every one of the 83 exported morphs.
+          # Record shapes in independent meshes so Blender parenting never leaks into GLB.
+          def snapshot(obj):
+              bpy.context.view_layer.update()
+              return [human.matrix_world.inverted() @ obj.matrix_world @ v.co for v in obj.data.vertices]
+          def refit_official_assets():
+              for obj,mapping in fitting_sources:
+                  C.fit_clothes_to_human(obj,human,mhclo=mapping,set_parent=False)
+              bpy.context.view_layer.update()
+          refit_official_assets()
+          fitted=[]
+          for obj,rec in zip(accessories,asset_records):
+              dst=obj.copy()
+              dst.data=obj.data.copy()
+              bpy.context.collection.objects.link(dst)
+              dst.parent=None
+              dst.matrix_world=human.matrix_world.copy()
+              dst.name='Horizon'+rec['type']
+              dst.data.name=dst.name+'Mesh'
+              dst.modifiers.clear()
+              if dst.data.shape_keys: dst.shape_key_clear()
+              neutral=snapshot(obj)
+              for v,p in zip(dst.data.vertices,neutral): v.co=p
+              dst.data.update()
+              dst.shape_key_add(name='Basis')
+              fitted.append((obj,dst,neutral))
+          for name in exported:
+              keys[name].value=1
+              bpy.context.view_layer.update()
+              refit_official_assets()
+              for src,dst,neutral in fitted:
+                  pts=snapshot(src)
+                  assert len(pts)==len(neutral)
+                  sk=dst.shape_key_add(name=name)
+                  for v,p in zip(sk.data,pts): v.co=p
+                  sk.value=0
+              keys[name].value=0
+          refit_official_assets()
+          # Mature athletic reference, modest asymmetric details rather than perfect symmetry.
+          preset={'head-scale-horiz':.18,'head-scale-depth':.08,'head-scale-vert':-.10,
+                  'chin-width':.42,'chin-height':.14,'chin-bones':.30,
+                  'cheek-bones':.38,'cheek-volume':-.20,'eye-scale':-.12,'eye-height1':-.25,
+                  'brow-height':-.18,'nose-scale-depth':.18,'nose-scale-horiz':.12,
+                  'mouth-lowerlip-volume':-.20,'jaw-asym-1':.12,'asym-nose-1':-.12}
+          defaults={}
+          for c in controls:
+              val=preset.get(c['id'],0)
+              n=c['positive'] if val>0 else c['negative']
+              if n and val: defaults[n]=abs(val)
+          for obj in [head]+eyes+[d for _,d,_ in fitted]:
+              for k in list(obj.data.shape_keys.key_blocks)[1:]: k.value=defaults.get(k.name,0)
+          for src,dst,neutral in fitted:
+              src.hide_render=True
+              src.hide_set(True)
+              movement=max((k.data[i].co-neutral[i]).length for k in list(dst.data.shape_keys.key_blocks)[1:] for i in range(len(neutral)))
+              assert movement>1e-5, ('Asset fitting did not respond to morphs',dst.name)
+              print('HORIZON_OFFICIAL_ASSET',dst.name,len(neutral),movement)
+          asset_records.append({'name':skin_path.stem,'type':'Skin','license':'CC0','author':'makehuman_system','source':'https://static.makehumancommunity.org/assets/assetpacks/makehuman_system_assets.html'})
+          (out/'asset-credits.json').write_text(json.dumps(asset_records,indent=2))
+          bpy.ops.file.pack_all()
+          bpy.ops.object.select_all(action='DESELECT')
+          head.select_set(True);bpy.context.view_layer.objects.active=head
+          for eye in eyes: eye.select_set(True)
+          for _,dst,_ in fitted: dst.select_set(True)
+          glb=out/'horizon-face.glb'
+          bpy.ops.export_scene.gltf(filepath=str(glb),export_format='GLB',use_selection=True,export_apply=False,export_morph=True,export_animations=False)
+          # Inspect GLB JSON and verify every nonempty target survived the export.
+          with glb.open('rb') as fh:
+              magic,ver,total=struct.unpack('<4sII',fh.read(12))
+              size,typ=struct.unpack('<I4s',fh.read(8))
+              assert magic==b'glTF' and ver==2 and typ==b'JSON'
+              data=json.loads(fh.read(size))
+          gmesh=next(m for m in data['meshes'] if m.get('extras',{}).get('targetNames'))
+          actual=gmesh['extras']['targetNames']
+          assert set(actual)==set(exported),(actual,exported)
+          assert len(data['meshes'])==6, 'Expected head, two eyes, hair, brows and lashes'
+          assert all(set(m.get('extras',{}).get('targetNames',[]))==set(exported) for m in data['meshes']), 'Missing accessory morphs'
+          assert data.get('images'), 'Official textures not exported'
+          assert all(len(p.get('targets',[]))==len(actual) for p in gmesh['primitives'])
+          manifest={'asset':'horizon-face.glb','stage':'unrigged face donor / provisional neck cut','vertices':len(ids),'polygons':len(source_faces),
+                    'morph_count':len(actual),'morph_names':actual,'controls':controls,'default_weights':defaults,
+                    'glb_verified':True,'godot_import_verified':False,'eye_count':len(eyes),'official_assets':asset_records,'reference_preset':preset}
+          (out/'face-controls.json').write_text(json.dumps(manifest,indent=2))
+          print('HORIZON_FACE_EXPORT',json.dumps(manifest))
+          # Isolate the exported head for review; the original donor .blend is already saved.
+          human.hide_render=True
+          human.hide_set(True)
+          bpy.ops.wm.save_as_mainfile(filepath=str(out/'horizon-face-lab.blend'))
+          for deg in (0,40,90):
+              a=math.radians(deg);cam.location=target+Vector((math.sin(a),-math.cos(a),.03))*height*2
+              aim(cam,target);scene.render.filepath=str(out/f'head-{deg}.png')
+              bpy.ops.render.render(write_still=True)
+          # Face studies: stronger but bounded sculpt recipes, identical camera and assets.
+          recipes={
+           '00-neutral':{},
+           '01-wonderkid':{'head-scale-horiz':-.38,'head-scale-vert':-.18,'chin-width':-.48,
+            'chin-height':-.34,'chin-bones':-.30,'cheek-volume':.46,'cheek-bones':-.12,
+            'eye-scale':.18,'eye-height1':.16,'brow-height':.22,'nose-scale-depth':-.28,
+            'nose-scale-horiz':-.20,'mouth-lowerlip-volume':.30},
+           '02-powerhouse':{'head-scale-horiz':.50,'head-scale-depth':.28,'head-scale-vert':-.20,
+            'chin-width':.78,'chin-bones':.65,'chin-height':.22,'cheek-bones':.45,
+            'cheek-volume':.16,'eye-scale':-.24,'eye-height1':-.38,'brow-height':-.42,
+            'brow-depth':.28,'nose-scale-horiz':.44,'nose-scale-depth':.28,'mouth-lowerlip-volume':-.18},
+           '03-sharp':{'head-scale-horiz':-.45,'head-scale-vert':.30,'head-scale-depth':.12,
+            'chin-width':-.18,'chin-height':.45,'chin-bones':.38,'cheek-bones':.72,
+            'cheek-volume':-.52,'eye-scale':-.18,'eye-height1':-.34,'brow-height':-.18,
+            'nose-scale-depth':.50,'nose-scale-horiz':-.23,'mouth-lowerlip-volume':-.20,
+            'asym-nose-1':.14,'jaw-asym-1':-.12}
+          }
+          objects=[head]+eyes+[d for _,d,_ in fitted]
+          control_by_id={c['id']:c for c in controls}
+          results={}
+          from itertools import combinations
+          def apply_recipe(recipe):
+              weights={}
+              for ident,value in recipe.items():
+                  assert ident in control_by_id,('Unknown control',ident)
+                  c=control_by_id[ident]
+                  name=c['positive'] if value>0 else c['negative']
+                  assert name and c['min']<=value<=c['max'],(ident,value)
+                  weights[name]=abs(value)
+              for obj in objects:
+                  for k in list(obj.data.shape_keys.key_blocks)[1:]: k.value=weights.get(k.name,0)
+              bpy.context.view_layer.update()
+              return weights
+          # Build independent, fully morph-compatible groom meshes. Original exported face stays intact.
+          library_dir=out/'groom-library'
+          library_dir.mkdir(exist_ok=True)
+          hair_library={'short02':fitted[0][1]}
+          groom_report={}
+          for k in keys:
+              if k.name in exported: k.value=0
+          human.hide_set(False)
+          for stem in ('short01','short03','short04','afro01'):
+              p=locate(stem,'.mhclo')
+              src=H.add_mhclo_asset(str(p),human,asset_type='Hair',subdiv_levels=0,material_type='GAMEENGINE',set_up_rigging=False)
+              assert src and src.type=='MESH' and len(src.data.vertices)>0,stem
+              mapping=Mhclo()
+              mapping.load(str(p));mapping.clothes=src
+              assert len(mapping.verts)==len(src.data.vertices)
+              C.fit_clothes_to_human(src,human,mhclo=mapping,set_parent=False)
+              neutral=snapshot(src)
+              dst=src.copy();dst.data=src.data.copy()
+              bpy.context.collection.objects.link(dst)
+              dst.parent=None;dst.matrix_world=human.matrix_world.copy()
+              dst.name='HorizonHair_'+stem
+              dst.data.name=dst.name+'Mesh'
+              dst.modifiers.clear()
+              if dst.data.shape_keys: dst.shape_key_clear()
+              for v,pnt in zip(dst.data.vertices,neutral): v.co=pnt
+              dst.data.update();dst.shape_key_add(name='Basis')
+              for name in exported:
+                  keys[name].value=1
+                  bpy.context.view_layer.update()
+                  C.fit_clothes_to_human(src,human,mhclo=mapping,set_parent=False)
+                  pts=snapshot(src)
+                  sk=dst.shape_key_add(name=name)
+                  for v,pnt in zip(sk.data,pts): v.co=pnt
+                  sk.value=0;keys[name].value=0
+              C.fit_clothes_to_human(src,human,mhclo=mapping,set_parent=False)
+              src.hide_render=True;src.hide_set(True)
+              movement=max((k.data[i].co-neutral[i]).length for k in list(dst.data.shape_keys.key_blocks)[1:] for i in range(len(neutral)))
+              assert movement>1e-5,(stem,movement)
+              hair_library[stem]=dst;objects.append(dst)
+              dst.hide_render=False;dst.hide_set(False)
+              bpy.ops.object.select_all(action='DESELECT');dst.select_set(True);bpy.context.view_layer.objects.active=dst
+              hair_file=library_dir/(stem+'.glb')
+              bpy.ops.export_scene.gltf(filepath=str(hair_file),export_format='GLB',use_selection=True,export_apply=False,export_morph=True,export_animations=False)
+              with hair_file.open('rb') as fh:
+                  fh.read(12);size,typ=struct.unpack('<I4s',fh.read(8));data_h=json.loads(fh.read(size))
+              assert len(data_h['meshes'])==1
+              assert set(data_h['meshes'][0].get('extras',{}).get('targetNames',[]))==set(exported),stem
+              groom_report[stem]={'vertices':len(neutral),'morphs':len(exported),'max_delta':movement,'license':'CC0'}
+              dst.hide_render=True;dst.hide_set(True)
+          human.hide_render=True;human.hide_set(True)
+          # Keep official texture variations as independent material data.
+          # Keep every material and its textures alive across MPFB's material cleanup.
+          # A Python reference alone does not count as a Blender datablock user.
+          keeper_mesh=bpy.data.meshes.new('HorizonSkinLibraryKeeperMesh')
+          keeper=bpy.data.objects.new('HorizonSkinLibraryKeeper',keeper_mesh)
+          bpy.context.collection.objects.link(keeper)
+          keeper.hide_render=True;keeper.hide_set(True)
+          skin_library={}
+          def preserve_skin(stem,source):
+              m=source.copy()
+              m.name='HorizonSkin_'+stem
+              m.use_fake_user=True
+              if m.use_nodes:
+                  for node in m.node_tree.nodes:
+                      if node.type=='TEX_IMAGE' and node.image:
+                          # Retain an independent texture datablock so subsequent
+                          # MPFB skin imports cannot replace its source image.
+                          img=node.image.copy()
+                          img.name='HorizonSkinTex_'+stem+'_'+node.name
+                          img.use_fake_user=True
+                          if not img.packed_file and img.source=='FILE':
+                              img.pack()
+                          node.image=img
+              keeper_mesh.materials.append(m)
+              skin_library[stem]=m
+              return m
+          original_skin=preserve_skin('middleage_caucasian_male',head.data.materials[0])
+          head.data.materials[0]=original_skin
+          for stem in ('young_caucasian_male2','young_african_male','young_asian_male'):
+              p=locate(stem,'.mhmat')
+              H.set_character_skin(str(p),human,skin_type='GAMEENGINE',material_instances=False)
+              preserve_skin(stem,human.data.materials[0])
+              assert all(m.users>0 and bpy.data.materials.get(m.name)==m for m in skin_library.values()),stem
+              print('HORIZON_SKIN_RETAINED',stem,[(m.name,m.users) for m in skin_library.values()])
+          looks={
+           '00-neutral':('short02','middleage_caucasian_male'),
+           '01-wonderkid':('short01','young_caucasian_male2'),
+           '02-powerhouse':('afro01','young_african_male'),
+           '03-sharp':('short04','young_asian_male')
+          }
+          def select_look(label):
+              hair,skin=looks[label]
+              for stem,obj in hair_library.items():
+                  obj.hide_render=stem!=hair;obj.hide_set(stem!=hair)
+              head.data.materials[0]=skin_library[skin]
+              bpy.context.view_layer.update()
+          # Material tuning on copies: preserve official texture connections.
+          # Fine pores are a Blender-only procedural preview, not claimed as baked mobile normals.
+          for stem,m in skin_library.items():
+              if not m.use_nodes: continue
+              nt=m.node_tree
+              b=next((n for n in nt.nodes if n.type=='BSDF_PRINCIPLED'),None)
+              if b is None: continue
+              if not b.inputs['Roughness'].is_linked: b.inputs['Roughness'].default_value=.52
+              if 'Specular IOR Level' in b.inputs and not b.inputs['Specular IOR Level'].is_linked:
+                  b.inputs['Specular IOR Level'].default_value=.28
+              if not b.inputs['Normal'].is_linked:
+                  noise=nt.nodes.new('ShaderNodeTexNoise');noise.inputs['Scale'].default_value=145
+                  noise.inputs['Detail'].default_value=2
+                  uvnode=nt.nodes.new('ShaderNodeTexCoord')
+                  nt.links.new(uvnode.outputs['UV'],noise.inputs['Vector'])
+                  bump=nt.nodes.new('ShaderNodeBump');bump.inputs['Strength'].default_value=.13
+                  bump.inputs['Distance'].default_value=.00035
+                  nt.links.new(noise.outputs['Fac'],bump.inputs['Height']);nt.links.new(bump.outputs['Normal'],b.inputs['Normal'])
+          # Save official texture inventory and preview choices for the next Godot integration.
+          look_report={'grooms':groom_report,'existing_groom':'short02','looks':looks,
+           'skins':{k:[n.image.name for n in m.node_tree.nodes if n.type=='TEX_IMAGE' and n.image] for k,m in skin_library.items() if m.use_nodes},
+           'license':'CC0 system assets','preview_only':'procedural pore bump; bake or replace before Godot export'}
+          (out/'groom-material-review.json').write_text(json.dumps(look_report,indent=2))
+          print('HORIZON_GROOM_LIBRARY',json.dumps(look_report))
+          # Character Art Polish 001: one athlete, one groom, one skin, three focused sculpts.
+          # Keep the original geometry and every editable facial shape.
+          study_dir=out/'art-polish';study_dir.mkdir(exist_ok=True)
+          scene.cycles.use_denoising=True
+          scene.cycles.samples=48
+          scene.render.resolution_x=900
+          scene.render.resolution_y=900
+          looks['polish']=('short04','young_caucasian_male2')
+          select_look('polish')
+          base_recipe=dict(recipes['01-wonderkid'])
+          def render_angle(name,deg):
+              a=math.radians(deg)
+              cam.location=target+Vector((math.sin(a),-math.cos(a),.025))*height*2
+              aim(cam,target)
+              scene.render.filepath=str(study_dir/f'{name}-{deg}.png')
+              bpy.ops.render.render(write_still=True)
+          # Fix framing for a portrait; keep it identical for before/after.
+          cam.data.ortho_scale=height*.195
+          target=Vector((target.x,target.y,hi.z-height*.064))
+          scene.view_settings.exposure=-.45
+          scene.world.node_tree.nodes['Background'].inputs[1].default_value=.18
+          for light in bpy.data.lights: light.energy*=.70
+          apply_recipe(base_recipe)
+          render_angle('00-before',0)
+          # Duplicate material before editing: the established skin library remains available.
+          def principal(mat):
+              return next(n for n in mat.node_tree.nodes if n.type=='BSDF_PRINCIPLED')
+          def scalar(node,name,value):
+              if name not in node.inputs: return
+              sock=node.inputs[name]
+              for link in list(sock.links): node.id_data.links.remove(link)
+              sock.default_value=value
+          def tint_texture(mat,color):
+              b=principal(mat);nt=mat.node_tree;sock=b.inputs['Base Color']
+              if sock.is_linked:
+                  src=sock.links[0].from_socket
+                  for link in list(sock.links): nt.links.remove(link)
+                  mix=nt.nodes.new('ShaderNodeMixRGB')
+                  mix.blend_type='MULTIPLY';mix.inputs[0].default_value=1
+                  mix.inputs[2].default_value=(*color,1)
+                  nt.links.new(src,mix.inputs[1]);nt.links.new(mix.outputs[0],sock)
+              else:
+                  old=tuple(sock.default_value)
+                  sock.default_value=tuple(old[i]*color[i] for i in range(3))+(1,)
+          skin=skin_library['young_caucasian_male2'].copy()
+          skin.name='Horizon_AthleteSkin_Polish001'
+          skin.use_fake_user=True
+          head.data.materials[0]=skin
+          b=principal(skin)
+          # Skin is solid, not a hair card: prevent accidental alpha transmission.
+          scalar(b,'Alpha',1.0)
+          scalar(b,'Roughness',.56)
+          scalar(b,'Metallic',0.0)
+          scalar(b,'Specular IOR Level',.25)
+          scalar(b,'Subsurface Weight',.035)
+          tint_texture(skin,(.79,.70,.63))
+          # Groom retains original coverage/alpha map. Reduce gray specular and tint
+          # the existing diffuse texture rather than painting over the strand pattern.
+          groom=hair_library['short04']
+          groom_materials=[]
+          for i,old in enumerate(list(groom.data.materials)):
+              if old is None or not old.use_nodes: continue
+              m=old.copy();m.name='Horizon_AthleteHair_Polish001_'+str(i)
+              groom.data.materials[i]=m;groom_materials.append(m.name)
+              b=principal(m)
+              scalar(b,'Roughness',.84)
+              scalar(b,'Metallic',0.0)
+              scalar(b,'Specular IOR Level',.14)
+              scalar(b,'Coat Weight',0.0)
+              tint_texture(m,(.35,.25,.18))
+          # More believable, less washed-out eyes; same eyes and identity morphs.
+          for m,color,rough in zip(eye_mats,
+              [(.61,.56,.51,1),(.022,.013,.008,1),(.075,.037,.014,1),(.004,.003,.002,1)],
+              [.32,.27,.25,.24]):
+              b=principal(m);b.inputs['Base Color'].default_value=color
+              scalar(b,'Roughness',rough)
+              scalar(b,'Specular IOR Level',.36)
+          # Portrait lighting: asymmetric soft key, weak fill, controlled edge light.
+          lights=[o for o in scene.objects if o.type=='LIGHT']
+          assert len(lights)==3,len(lights)
+          for o,(offset,power,size) in zip(lights,
+           [((-.46,-.62,.40),26,.31),((.55,-.48,.14),7,.38),((.30,.45,.50),18,.24)]):
+              o.location=target+Vector(offset)*height;aim(o,target)
+              o.data.energy=power*height**2;o.data.size=size*height
+          scene.world.node_tree.nodes['Background'].inputs[1].default_value=.12
+          scene.view_settings.exposure=-.25
+          # Compare related anatomy, not different hairstyles or textures.
+          athlete={'head-scale-horiz':-.06,'head-scale-vert':-.05,'head-scale-depth':.10,
+           'chin-width':.24,'chin-height':.06,'chin-bones':.38,'chin-cleft':.13,
+           'cheek-bones':.48,'cheek-volume':-.18,'cheek-inner':-.13,
+           'eye-scale':-.10,'eye-height1':-.24,'eye-height2':.10,'eye-trans':.10,
+           'brow-height':-.22,'brow-angle':-.18,'brow-depth':.20,
+           'nose-scale-depth':.21,'nose-scale-horiz':-.10,'nose-point-width':.24,
+           'nose-nostrils-width':.16,'mouth-cupidsbow-width':.22,
+           'mouth-lowerlip-height':-.10,'mouth-lowerlip-volume':-.12,'mouth-lowerlip-width':.15,
+           'jaw-asym-1':.08,'asym-nose-1':-.12,'asym-mouth-1':.06}
+          variants={
+           '01-material-only':base_recipe,
+           '02-athlete':athlete,
+           '03-athlete-angular':dict(athlete,**{'head-scale-horiz':-.19,'chin-width':.05,
+           'chin-height':.22,'cheek-bones':.62,'cheek-volume':-.32,'nose-scale-depth':.38,
+           'nose-point-width':.05,'nose-nostrils-width':-.10,'brow-angle':-.32,
+           'mouth-lowerlip-volume':-.23,'asym-nose-1':-.20})
+          }
+          # HORIZON Hair Studio 001: editable guide curves -> game-ready textured cards.
+          # Native Blender tool, no external add-on dependency. Keep the original groom for A/B.
+          import random, numpy as np
+          from mathutils.bvhtree import BVHTree
+          from mathutils.geometry import barycentric_transform
+          rng=random.Random(27031)
+          star={'head-scale-depth':.045,'head-scale-horiz':-.04,'head-scale-vert':-.075,
+           'chin-height':-.10,'chin-width':.10,'chin-bones':.14,'chin-cleft':.035,
+           'nose-nostrils-width':-.10,'nose-point-width':-.085,'nose-scale-depth':.08,'nose-scale-horiz':-.17,
+           'mouth-cupidsbow-width':.08,'mouth-lowerlip-height':-.025,'mouth-lowerlip-volume':.04,'mouth-lowerlip-width':.06,
+           'cheek-bones':.29,'cheek-volume':.15,'cheek-inner':.06,'eye-scale':.09,'eye-height1':.14,
+           'eye-height2':.035,'eye-height3':.10,'eye-trans':.10,'eye-vertical':.035,
+           'brow-height':.21,'brow-angle':.17,'brow-depth':-.15,'jaw-asym-1':.025,
+           'asym-nose-1':-.035,'asym-mouth-1':.025,'forehead-projection':.06,'forehead-temple':.07,
+           'nose-bridge-curve':-.085,'nose-hump':-.05,'nose-width1':-.07,'nose-width2':-.11,'nose-width3':-.06,
+           'nose-tip-elevation':.11,'chin-jaw-drop':-.045,'chin-prognathism':-.025,
+           'mouth-upperlip-volume':.025,'mouth-scale-horiz':.19,'orbital-ridge':-.17,'mandible-angle':.20}
+          study_dir=out/'hair-studio';study_dir.mkdir(exist_ok=True)
+          apply_recipe(star)
+          for stem,obj in hair_library.items():
+              obj.hide_render=stem!='short02';obj.hide_set(stem!='short02')
+          for deg in (0,40,90):render_angle('00-original',deg)
+          # Start from neutral head topology; use actual scalp intersections, not an ellipsoid cap.
+          apply_recipe({})
+          neutral=[v.co.copy() for v in head.data.shape_keys.key_blocks[0].data]
+          head.data.calc_loop_triangles()
+          triangles=[tuple(t.vertices) for t in head.data.loop_triangles]
+          tree=BVHTree.FromPolygons(neutral,triangles,all_triangles=True)
+          center=Vector((0,-.055,1.632))
+          def ray_direction(phi,theta):
+              return Vector((math.sin(theta)*math.sin(phi),-math.sin(theta)*math.cos(phi),math.cos(theta)))
+          def scalp(d):
+              d=d.normalized()
+              p,n,i,dist=tree.ray_cast(center+d*.30,-d,.30)
+              if p is None:raise RuntimeError('Scalp ray missed')
+              tri=triangles[i]
+              w=barycentric_transform(p,*(neutral[j] for j in tri),Vector((1,0,0)),Vector((0,1,0)),Vector((0,0,1)))
+              w=tuple(float(x) for x in w)
+              if n.dot(d)<0:n=-n
+              return p,n,tri,w
+          def boundary(phi):
+              # Low taper at temples/nape, irregular rather than a ruler-straight hairline.
+              f=math.cos(phi)
+              return math.radians(62+24*(1-f)+5*math.sin(phi)**2+1.7*math.sin(phi*7)+.8*math.sin(phi*19))
+          # Hair Studio 002: continuous scalp foundation + overlapping directional clumps.
+          # A single shared atlas contains the close-cropped scalp and four tuft textures.
+          W=H=1024
+          atlas=np.zeros((H,W,4),dtype=np.float32)
+          random_np=np.random.default_rng(27032)
+          yy,xx=np.mgrid[0:512,0:1024]
+          u=(xx+.5)/1024;v=(yy+.5)/512
+          phi=u*2*math.pi
+          fade_start=.87+.085*np.maximum(0,np.cos(phi))**4
+          fade=np.clip((1-v)/(1-fade_start),0,1)
+          fade=fade*fade*(3-2*fade)
+          grain=random_np.random(u.shape)
+          fiber=.5+.5*np.cos(2*math.pi*(u*290+.9*np.sin(v*8+phi)+.4*np.sin(v*27+phi*4)))
+          micro=.5+.5*np.sin(2*math.pi*(u*391+v*117+.24*np.sin(u*89)))
+          tone=(.66+.29*fiber+.18*grain+.13*micro)*(1+.17*v)
+          basecolor=np.array([.065,.036,.019])
+          atlas[512:,:,:3]=tone[...,None]*basecolor
+          # Fine coverage noise at the edge, but continuous dense coverage across crown.
+          atlas[512:,:,3]=np.where(v<fade_start,1.0,np.clip(fade*1.24+(grain-.5)*.12,0,1))
+          yy,xx=np.mgrid[0:512,0:256]
+          u=(xx+.5)/256;v=(yy+.5)/512
+          rng=random.Random(9217)
+          for tile in range(4):
+              a=np.zeros_like(u);rgb=np.zeros((*u.shape,3),dtype=np.float64)
+              for k in range(52):
+                  root=.045+.91*(k+.5)/52+rng.uniform(-.009,.009)
+                  tip=.50+(root-.50)*rng.uniform(.30,.86)+rng.uniform(-.05,.05)
+                  end=rng.uniform(.73,.999)
+                  path=root+(tip-root)*v+.018*np.sin(v*math.pi*1.5+rng.uniform(0,6.28))*v
+                  width=rng.uniform(.010,.019)*(1-.57*v)
+                  coverage=np.exp(-((u-path)/np.maximum(width,.002))**2*1.4)
+                  coverage*=np.clip((end-v)*55,0,1)
+                  tone=rng.uniform(.62,1.64)*(.64+.58*v)
+                  rgb+=coverage[...,None]*np.array([.084,.047,.025])*tone[...,None]
+                  a+=coverage
+              color=np.where(a[...,None]>1e-5,rgb/np.maximum(a[...,None],1e-5),basecolor)
+              edge=np.clip(np.minimum(u,1-u)*38,0,1)
+              alpha=np.clip(a*.92,0,1)*edge
+              atlas[:512,tile*256:(tile+1)*256]=np.concatenate([np.clip(color,0,1),alpha[...,None]],axis=2)
+          image=bpy.data.images.new('HorizonCrop002Atlas',width=W,height=H,alpha=True)
+          image.pixels.foreach_set(atlas.astype(np.float32).ravel())
+          atlas_path=study_dir/'hair-dna-007-atlas.png'
+          image.filepath_raw=str(atlas_path);image.file_format='PNG';image.save()
+          assert atlas_path.is_file() and atlas_path.stat().st_size>0, str(atlas_path)
+          image=bpy.data.images.load(str(atlas_path),check_existing=False)
+          image.pack()
+          mat=bpy.data.materials.new('HorizonCrop002Hair');mat.use_nodes=True
+          nt=mat.node_tree;b=principal(mat)
+          tex=nt.nodes.new('ShaderNodeTexImage');tex.image=image
+          nt.links.new(tex.outputs['Color'],b.inputs['Base Color'])
+          nt.links.new(tex.outputs['Alpha'],b.inputs['Alpha'])
+          scalar(b,'Roughness',.87);scalar(b,'Specular IOR Level',.13);scalar(b,'Metallic',0)
+          scalar(b,'Coat Weight',0)
+          mat.use_backface_culling=False
+          head_keys=head.data.shape_keys.key_blocks
+          morph_deltas={name:[a.co-b for a,b in zip(head_keys[name].data,neutral)] for name in exported}
+          # Hair DNA 007: complete the twelve-style prototype library.
+          specs={
+           '09-slick-back':{'seed':709,'style':'slick','lift':.012},
+           '10-natural-afro':{'seed':710,'style':'afro','radius':.0041,'length':.030},
+           '11-modern-mullet':{'seed':711,'style':'mullet','tail_length':.065},
+           '12-samurai-bun':{'seed':712,'style':'bun','bun_radius':.022}
+          }
+          def hairline(phi):
+              ang=math.atan2(math.sin(phi),math.cos(phi))
+              return boundary(phi)-math.radians(5*math.exp(-((abs(ang)-1.57)/.33)**2))
+          def sample_surface(d):
+              d=d.normalized()
+              phi=math.atan2(d.x,-d.y)
+              theta=math.acos(max(-1,min(1,d.z)))
+              d=ray_direction(phi,min(theta,hairline(phi)-.012))
+              return scalp(d)
+          def build_crop(label,spec):
+              rng=random.Random(spec['seed'])
+              verts=[];faces=[];uvs=[];anchors=[];groups=[]
+              guides=bpy.data.curves.new(label+'_Guides','CURVE');guides.dimensions='3D'
+              guide_obj=bpy.data.objects.new(label+'_EditableGuides',guides)
+              bpy.context.collection.objects.link(guide_obj);guide_obj.matrix_world=head.matrix_world.copy()
+              guide_obj.hide_render=True;guide_obj.hide_set(True)
+              def vertex(p,anchor,uv):
+                  i=len(verts);verts.append(p.copy());anchors.append(anchor);uvs.append(uv);return i
+              def guide(path,name,kind,anchor_index):
+                  spline=guides.splines.new('POLY');spline.points.add(len(path)-1)
+                  for pt,p in zip(spline.points,path):pt.co=(*p,1)
+                  groups.append({'name':name,'kind':kind,'root_locked_points':anchor_index,
+                     'points_m':[list(p) for p in path]})
+              def tangent_frame(path,j):
+                  t=path[min(j+1,len(path)-1)]-path[max(j-1,0)]
+                  if t.length<1e-8:t=Vector((0,1,0))
+                  t.normalize()
+                  axis=Vector((0,0,1))
+                  if abs(t.dot(axis))>.91:axis=Vector((1,0,0))
+                  u=t.cross(axis).normalized();v=t.cross(u).normalized()
+                  return t,u,v
+              # Transport the transverse frame to prevent twist flips on curved braids.
+              def frames(path):
+                  result=[]
+                  for j in range(len(path)):
+                      t,u,v=tangent_frame(path,j)
+                      if result:
+                          prev=result[-1][1];u=prev-t*prev.dot(t)
+                          if u.length<1e-6:_,u,v=tangent_frame(path,j)
+                          else:u.normalize();v=t.cross(u).normalized()
+                      result.append((t,u,v))
+                  return result
+              def tube(path,mapping,radius,orbit=0.0,phase=0.0,turns=0.0,sides=7,band=False):
+                  start=len(verts);fs=frames(path)
+                  for j,(p,anchor) in enumerate(zip(path,mapping)):
+                      t=j/max(1,len(path)-1);_,u,v=fs[j]
+                      ang=phase+2*math.pi*turns*t
+                      mid=p+orbit*(u*math.cos(ang)+v*math.sin(ang))
+                      taper=1.0 if band else (.70+.30*min(1,t*10))*(1-.28*t**5)
+                      for k in range(sides):
+                          beta=2*math.pi*k/sides
+                          q=mid+(u*math.cos(beta)+v*math.sin(beta))*radius*taper
+                          # Solid region of the scalp atlas, never the alpha-cut edge.
+                          vertex(q,anchor,((.17 if band else .21)+.17*k/sides,.59+.12*t))
+                      if j:
+                          for k in range(sides):
+                              a=start+(j-1)*sides+k;b=start+(j-1)*sides+(k+1)%sides
+                              faces.append((a,b,b+sides,a+sides))
+                  faces.append(tuple(start+k for k in reversed(range(sides))))
+                  last=start+(len(path)-1)*sides
+                  faces.append(tuple(last+k for k in range(sides)))
+              def ribbon(path,mapping,normals,width,tile):
+                  start=len(verts);fs=frames(path)
+                  for j,(p,anchor,n) in enumerate(zip(path,mapping,normals)):
+                      t=j/(len(path)-1)
+                      tang=fs[j][0]
+                      lateral=n.cross(tang)
+                      if lateral.length<1e-7:lateral=fs[j][1].copy()
+                      lateral.normalize()
+                      # Thicker middle, finely tapered tips, curved section.
+                      half=width*(.82+.28*math.sin(math.pi*t))*(1-.78*t**3)
+                      for side in (-1,0,1):
+                          pos=p+lateral*side*half+n*(.0011 if side==0 else -.0005)*(1-.7*t)
+                          vertex(pos,anchor,((tile+.5+side*.488)/4,.002+t*.494))
+                      if j:
+                          a=start+(j-1)*3
+                          faces.extend([(a,a+1,a+4,a+3),(a+1,a+2,a+5,a+4)])
+              def cap(style):
+                  # Denser conforming scalp shell. 1.8 mm minimum clearance reduces
+                  # intersections between low-resolution shell chords and the skin.
+                  # Fine stipple remains in the texture, not large transparent bands.
+                  rings=32;around=112
+                  for r in range(rings+1):
+                      frac=.005+.995*r/rings
+                      for k in range(around+1):
+                          phi=2*math.pi*k/around
+                          theta=hairline(phi)*frac
+                          d=ray_direction(phi,theta)
+                          p,n,tri,w=scalp(d)
+                          if style=='buzz':
+                              h=.0018+.0034*max(0,1-(theta/1.08)**2)
+                          else:
+                              h=.0018+.0038*max(0,1-(theta/.99)**3)
+                          # Keep the very short perimeter conformal but above the skin.
+                          vertex(p+n*h,(tri,w),(k/around*.998+.001,.508+frac*.485))
+                      if r:
+                          for k in range(around):
+                              a=(r-1)*(around+1)+k;c=a+around+1
+                              faces.append((a,c,c+1,a+1))
+                  return len(verts)
+              def curl_lock(p,n,anchor,radius,turns,rise,lean,phase):
+                  # Three-dimensional spring-shaped hair lock with a root taper and curved free end.
+                  normal=n.normalized()
+                  lateral=normal.cross(Vector((0,1,0)))
+                  if lateral.length<1e-6:lateral=normal.cross(Vector((1,0,0)))
+                  lateral.normalize()
+                  second=normal.cross(lateral).normalized()
+                  path=[];mapping=[];normals=[]
+                  for j in range(27):
+                      t=j/26
+                      angle=phase+turns*2*math.pi*t
+                      spiral=(lateral*math.cos(angle)+second*math.sin(angle))*radius
+                      spread=min(1,t*5)*(1-.32*t**4)
+                      point=p+normal*(.001+rise*t)+lean*(t*t)+spiral*spread
+                      path.append(point);mapping.append(anchor)
+                      normals.append((normal*.28+lateral*math.cos(angle)+second*math.sin(angle)).normalized())
+                  return path,mapping,normals
+              def surface_lock(phi0,theta0,phi1,theta1,lift,width,tag,free_length=0):
+                  path=[];aa=[];nn=[]
+                  layer=rng.uniform(.001,.005)
+                  phase=rng.uniform(0,6.28)
+                  release=None
+                  for j in range(23):
+                      t=j/22
+                      split=.68 if free_length>0 else 1.
+                      if t<=split:
+                          q=t/split
+                          u=q*q*(3-2*q)
+                          ph=phi0+(phi1-phi0)*u
+                          th=theta0+(theta1-theta0)*u
+                          p,n,tri,w=sample_surface(ray_direction(ph,th))
+                          h=.0028+lift*math.sin(math.pi*q*.87)+layer*math.sin(math.pi*q)
+                          point=p+n*h
+                          release=(point.copy(),n.copy(),(tri,w),ph)
+                      else:
+                          q=(t-split)/(1-split)
+                          p,n,(tri,w),ph=release
+                          radial=Vector((math.sin(ph),-math.cos(ph),0)).normalized()
+                          sway=.004*math.sin(math.pi*q)*math.sin(phase+q*4)
+                          point=p+radial*(.009*q+sway)+Vector((0,.007*q,-free_length*q*q))
+                          n=(radial+Vector((0,0,.18))).normalized()
+                      path.append(point);aa.append((tri,w));nn.append(n)
+                  guide(path,tag,'flow' if free_length else 'combed',15 if free_length else 23)
+                  ribbon(path,aa,nn,width,rng.randrange(4))
+              if spec['style']=='slick':
+                  cap('slick')
+                  # Forehead roots follow continuous swept-back paths, with minimal lateral bulk.
+                  for row in range(10):
+                      for k in range(24):
+                          f=(k+.5+rng.uniform(-.20,.20))/24
+                          x=-.83+1.66*f
+                          along=-.98+1.06*(row+.5)/10
+                          rr=math.sqrt(max(.01,1-x*x))
+                          d=Vector((x,rr*math.sin(along),rr*math.cos(along)))
+                          phi0=math.atan2(d.x,-d.y)
+                          theta0=math.acos(max(-1,min(1,d.z)))
+                          side=1 if x>=0 else -1
+                          phi1=side*(2.05+.96*(1-abs(x)))
+                          theta1=hairline(phi1)*rng.uniform(.77,.96)
+                          surface_lock(phi0,theta0,phi1,theta1,spec['lift']*rng.uniform(.65,1.12),
+                                       rng.uniform(.0032,.0058),'slick_%03d'%len(groups))
+              elif spec['style']=='afro':
+                  cap('afro')
+                  # Dense rounded envelope of tightly coiled independent locks, including sides and rear.
+                  # Roots are stratified on the scalp; length tapers softly toward the perimeter.
+                  for ring in range(10):
+                      frac=(ring+.5)/10
+                      count=10+ring*5
+                      for k in range(count):
+                          ph=2*math.pi*(k+.5*(ring%2)+rng.uniform(-.27,.27))/count
+                          th=hairline(ph)*(.08+.84*frac)
+                          p,n,tri,w=sample_surface(ray_direction(ph,th))
+                          radius=spec['radius']*rng.uniform(.65,1.40)
+                          rise=spec['length']*(.90+.15*math.cos(th))*(1-.31*frac**4)*rng.uniform(.75,1.21)
+                          lean=Vector((math.sin(ph),-math.cos(ph),0))*rng.uniform(-.003,.006)
+                          path,aa,nn=curl_lock(p,n,(tri,w),radius,rng.uniform(1.8,2.8),rise,lean,rng.uniform(0,6.28))
+                          guide(path,'afro_%03d'%len(groups),'coil',2)
+                          ribbon(path,aa,nn,rng.uniform(.0020,.0032),rng.randrange(4))
+              elif spec['style']=='mullet':
+                  cap('mullet')
+                  # Shorter broken forelock and longer crown/back, with a low-volume side silhouette.
+                  for row in range(10):
+                      for k in range(23):
+                          phi0=2*math.pi*(k+.5*(row%2)+rng.uniform(-.26,.26))/23
+                          phi0=math.atan2(math.sin(phi0),math.cos(phi0))
+                          frac=(row+.5)/10
+                          theta0=hairline(phi0)*(.10+.69*frac)
+                          side=1 if phi0>=0 else -1
+                          back=(1-math.cos(phi0))/2
+                          if abs(phi0)<.73 and frac>.42:
+                              # Textured short forward fringe.
+                              phi1=phi0+side*rng.uniform(.06,.28)
+                              theta1=hairline(phi1)-.026
+                              length=rng.uniform(.007,.019)
+                              lift=rng.uniform(.009,.016)
+                          else:
+                              phi1=side*min(math.pi,abs(phi0)+.45+.45*(1-frac))
+                              theta1=hairline(phi1)-.035
+                              rear=max(0,-math.cos(phi1))
+                              length=spec['tail_length']*rear**1.6*rng.uniform(.62,1.12)
+                              lift=.004+.010*back
+                          surface_lock(phi0,theta0,phi1,theta1,lift,rng.uniform(.0033,.0062),
+                              'mullet_%03d'%len(groups),length)
+                  # Secondary nape locks create irregular layered tips rather than a single sheet.
+                  for k in range(52):
+                      ph=math.pi+rng.uniform(-.63,.63)
+                      th=hairline(ph)*rng.uniform(.67,.86)
+                      surface_lock(ph,th,ph+rng.uniform(-.15,.15),hairline(ph)-.025,
+                                   .006,rng.uniform(.0025,.0042),'nape_%03d'%len(groups),
+                                   spec['tail_length']*rng.uniform(.60,1.13))
+              else:
+                  cap('bun')
+                  # High back knot. Every swept strand converges toward the gathered root.
+                  tie_d=Vector((0,.66,.75)).normalized()
+                  tp,tn,tt,tw=sample_surface(tie_d)
+                  knot=tp+tn*.032+Vector((0,.006,.006))
+                  for row in range(10):
+                      for k in range(22):
+                          ph=2*math.pi*(k+.5*(row%2)+rng.uniform(-.20,.20))/22
+                          th=hairline(ph)*(.13+.82*(row+.5)/10)
+                          d=ray_direction(ph,th)
+                          path=[];aa=[];nn=[]
+                          release=None
+                          for j in range(24):
+                              t=j/23
+                              if t<=.78:
+                                  q=t/.78;u=q*q*(3-2*q)
+                                  dr=d.lerp(tie_d,u*.94).normalized()
+                                  p,n,tri,w=sample_surface(dr)
+                                  point=p+n*(.003+.010*math.sin(math.pi*q*.86))
+                                  release=(point.copy(),n.copy(),(tri,w))
+                              else:
+                                  q=(t-.78)/.22
+                                  p,n,(tri,w)=release
+                                  point=p.lerp(knot-tn*.011,q)
+                              path.append(point);aa.append((tri,w));nn.append(n)
+                          guide(path,'tie_%03d'%len(groups),'gathered',24)
+                          ribbon(path,aa,nn,rng.uniform(.0031,.0058),rng.randrange(4))
+                  # Rounded central mass, all vertices follow the high-back scalp anchor.
+                  axis=tn.normalized();u=axis.cross(Vector((1,0,0))).normalized()
+                  v=axis.cross(u).normalized()
+                  radius=spec['bun_radius']
+                  rings=14;around=36;base=len(verts)
+                  for i in range(rings+1):
+                      polar=.008+(math.pi-.016)*i/rings
+                      for k in range(around+1):
+                          ph=2*math.pi*k/around
+                          r=radius*(1+.035*math.sin(ph*5+i*.65))
+                          p=knot+axis*(r*.83*math.cos(polar))+(u*math.cos(ph)+v*math.sin(ph))*r*math.sin(polar)
+                          vertex(p,(tt,tw),(.07+.82*k/around,.53+.18*i/rings))
+                      if i:
+                          for k in range(around):
+                              a=base+(i-1)*(around+1)+k;c=a+around+1
+                              faces.append((a,c,c+1,a+1))
+                  # Interleaved wrap ribbons across the knot surface, not simple exposed torus rings.
+                  for k in range(76):
+                      ph0=2*math.pi*(k+.5)/76
+                      phase=rng.uniform(-.2,.2)
+                      path=[];aa=[];nn=[]
+                      for j in range(27):
+                          t=j/26
+                          polar=.11+(math.pi-.22)*t
+                          ph=ph0+1.45*math.pi*t+phase
+                          d=(axis*(.83*math.cos(polar))+(u*math.cos(ph)+v*math.sin(ph))*math.sin(polar))
+                          p=knot+d*(radius+rng.uniform(.0009,.0022))
+                          path.append(p);aa.append((tt,tw));nn.append(d.normalized())
+                      guide(path,'bun_wrap_%03d'%k,'wrapped',27)
+                      ribbon(path,aa,nn,rng.uniform(.0020,.0035),rng.randrange(4))
+                  # Elastic band at the gathered root.
+                  path=[];aa=[]
+                  for k in range(33):
+                      ph=2*math.pi*k/32
+                      path.append(knot-axis*.018+(u*math.cos(ph)+v*math.sin(ph))*.013)
+                      aa.append((tt,tw))
+                  tube(path,aa,.0015,sides=6,band=True)
+              assert len(verts)>1000 and len(verts)<35000,(label,len(verts))
+              mesh_h=bpy.data.meshes.new(label+'_Mesh');mesh_h.from_pydata(verts,[],faces);mesh_h.update()
+              hair=bpy.data.objects.new(label+'_Hair',mesh_h)
+              bpy.context.collection.objects.link(hair);hair.matrix_world=head.matrix_world.copy()
+              mesh_h.materials.append(mat)
+              uv=mesh_h.uv_layers.new(name='UVMap')
+              for poly in mesh_h.polygons:
+                  poly.use_smooth=True
+                  for li in poly.loop_indices:uv.data[li].uv=uvs[mesh_h.loops[li].vertex_index]
+              hair.shape_key_add(name='Basis')
+              max_move=0.0
+              for name,deltas in morph_deltas.items():
+                  sk=hair.shape_key_add(name=name)
+                  for j,(tri,w) in enumerate(anchors):
+                      delta=deltas[tri[0]]*w[0]+deltas[tri[1]]*w[1]+deltas[tri[2]]*w[2]
+                      sk.data[j].co=verts[j]+delta;max_move=max(max_move,delta.length)
+                  sk.value=0
+              assert len(hair.data.shape_keys.key_blocks)-1==len(exported)
+              assert max_move>.001
+              (study_dir/(label+'-guides.json')).write_text(json.dumps({'space':'head local meters','groups':groups},indent=2))
+              return hair,{'style':spec['style'],'guide_groups':len(groups),'vertices':len(verts),
+                  'faces':len(faces),'morphs':len(exported),'max_morph_displacement':max_move}
+          def export_crop(hair,label):
+              bpy.ops.object.select_all(action='DESELECT');hair.select_set(True);bpy.context.view_layer.objects.active=hair
+              hair_file=study_dir/(label+'.glb')
+              bpy.ops.export_scene.gltf(filepath=str(hair_file),export_format='GLB',use_selection=True,export_apply=False,export_morph=True,export_animations=False)
+              blob=hair_file.read_bytes();size,typ=struct.unpack_from('<I4s',blob,12)
+              g=json.loads(blob[20:20+size])
+              assert len(g['meshes'])==1 and set(g['meshes'][0].get('extras',{}).get('targetNames',[]))==set(exported)
+              assert g.get('images') and g.get('materials')
+              for m in g['materials']:
+                  m['alphaMode']='MASK';m['alphaCutoff']=.26;m['doubleSided']=True
+                  assert m.get('pbrMetallicRoughness',{}).get('baseColorTexture')
+              j=json.dumps(g,separators=(',',':')).encode();j+=b' '*((-len(j))%4)
+              tail=blob[20+size:]
+              hair_file.write_bytes(struct.pack('<4sII',b'glTF',2,20+len(j)+len(tail))+struct.pack('<I4s',len(j),b'JSON')+j+tail)
+              return hair_file.stat().st_size
+          for obj in hair_library.values():obj.hide_render=True;obj.hide_set(True)
+          cam.data.ortho_scale=height*.245
+          target=target+Vector((0,0,-.025))
+          audit_variants={};new_hairs={}
+          for label,spec in specs.items():
+              apply_recipe({})
+              hair,report=build_crop(label,spec)
+              objects.append(hair);new_hairs[label]=hair
+              report['glb_bytes']=export_crop(hair,label)
+              audit_variants[label]=report
+              print('HORIZON_CROP_VARIANT',label,json.dumps(report),flush=True)
+              apply_recipe(star)
+              for deg in (0,40,90,180):render_angle(label,deg)
+              hair.hide_render=True;hair.hide_set(True)
+          apply_recipe(star)
+          new_hairs['09-slick-back'].hide_render=False;new_hairs['09-slick-back'].hide_set(False)
+          audit={'hair':'Hair DNA 007','method':'swept-back continuous strands, rounded tight coils, layered mullet and wrapped high knot','hair_dna':specs,
+           'variants':audit_variants,'atlas':[W,H],'alpha_cutoff':.26,'preset':star,
+           'scope':'Blender render review and separate GLBs. Game alpha cutout quality, clipping under animation, and mobile performance require Godot testing.'}
+          (study_dir/'hair-audit.json').write_text(json.dumps(audit,indent=2))
+          print('HORIZON_HAIR_DNA_007',json.dumps(audit),flush=True)
+          bpy.ops.file.pack_all()
+          bpy.ops.wm.save_as_mainfile(filepath=str(out/'horizon-hair-dna-007.blend'))
+          PY
+          blender --background --python-exit-code 1 --python /tmp/mpfb_test.py
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: horizon-hair-dna-007-review
+          path: review/
+          if-no-files-found: warn
+          retention-days: 7
