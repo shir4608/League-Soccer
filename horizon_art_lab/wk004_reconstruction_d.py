@@ -103,6 +103,8 @@ for m in original_materials:
     review.use_nodes=True
     tree=review.node_tree
     bsdf=next(n for n in tree.nodes if n.type=="BSDF_PRINCIPLED")
+    for link in list(bsdf.inputs["Metallic"].links): tree.links.remove(link)
+    bsdf.inputs["Metallic"].default_value=0.0
     tex=tree.nodes.new("ShaderNodeTexImage")
     tex.image=bpy.data.images.load(str(src/"identity-004_hd.jpg"),check_existing=True)
     tree.links.new(tex.outputs["Color"],bsdf.inputs["Base Color"])
@@ -146,10 +148,15 @@ def render(label,angle):
     aim(cam,target)
     scene.render.filepath=str(out/(label+".png"))
     bpy.ops.render.render(write_still=True)
+if mesh.has_custom_normals:
+    mesh.normals_split_custom_set([(0.0,0.0,0.0)]*len(mesh.loops))
 for angle,name in [(0,"front"),(45,"three-quarter"),(90,"profile")]:
     render("before-"+name,angle)
 for vert,co in zip(mesh.vertices,revised): vert.co=co
 mesh.update()
+# Recalculate shading from the edited surface instead of retaining stale imported normals.
+if mesh.has_custom_normals:
+    mesh.normals_split_custom_set([(0.0,0.0,0.0)]*len(mesh.loops))
 assert uv_before==[tuple(l.uv) for layer in mesh.uv_layers for l in layer.data]
 assert audit(revised)==(0,0)
 for angle,name in [(0,"front"),(45,"three-quarter"),(90,"profile")]:
