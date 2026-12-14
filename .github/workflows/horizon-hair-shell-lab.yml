@@ -1,4 +1,4 @@
-name: Horizon Hair Shell Lab 001 - Godot Compatibility
+name: Horizon Hair Shell Lab 001 - Godot 4.8 Compatibility
 on:
   push:
     branches: [horizon-blender-lab]
@@ -37,14 +37,16 @@ jobs:
           gh run download 49242551057 --repo "${GITHUB_REPOSITORY}" --name horizon-hair-polish-002-review --dir /tmp/polish
           find /tmp/polish -name 'horizon-hair-polish-002.blend' -print
           test -n "$(find /tmp/polish -name 'horizon-hair-polish-002.blend' -print -quit)"
-      - name: Install Godot 4.3 and software OpenGL
+      - name: Install Godot 4.8 and software OpenGL
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y -qq xvfb xauth libgl1-mesa-dri libgl1 libxcursor1 libxinerama1 libxi6 libxrandr2
-          curl -fL --retry 2 --connect-timeout 20 --max-time 240 https://github.com/godotengine/godot-builds/releases/download/4.3-stable/Godot_v4.3-stable_linux.x86_64.zip -o /tmp/godot.zip
+          curl -fL --retry 2 --connect-timeout 20 --max-time 240 https://github.com/godotengine/godot-builds/releases/download/4.8-stable/Godot_v4.8-stable_linux.x86_64.zip -o /tmp/godot.zip
           unzip -q /tmp/godot.zip -d /tmp/godot
-          chmod +x /tmp/godot/Godot_v4.3-stable_linux.x86_64
-          ln -s /tmp/godot/Godot_v4.3-stable_linux.x86_64 /tmp/godot/godot
+          chmod +x /tmp/godot/Godot_v4.8-stable_linux.x86_64
+          ln -s /tmp/godot/Godot_v4.8-stable_linux.x86_64 /tmp/godot/godot
+          /tmp/godot/godot --version | tee /tmp/godot-version.txt
+          grep -E '^4\.8\.stable' /tmp/godot-version.txt
           echo /tmp/godot >> "$GITHUB_PATH"
       - name: Extract static STAR previews with separate scalp geometry
         run: |
@@ -265,7 +267,7 @@ jobs:
                           await capture(label+("-after-" if mode==1 else "-before-")+str(degree)+".png")
                   report[label] = {"layers":layer_count,"shell_length_m":length_m,
                       "scalp_surfaces":scalp.mesh.get_surface_count(),"configured_rendering_method":str(ProjectSettings.get_setting("rendering/renderer/rendering_method")),
-                      "physics":false}
+                      "engine_version":Engine.get_version_info().get("string","unknown"),"physics":false}
                   print("HORIZON_GODOT_SHELL ",label," ",JSON.stringify(report[label]))
                   model.queue_free()
                   await process_frame
@@ -287,14 +289,14 @@ jobs:
           test -f "$HORIZON_REVIEW/godot-shell-audit.json"
           test "$(find "$HORIZON_REVIEW" -name '*.png' | wc -l)" -eq 18
           if grep -E 'SHADER ERROR|SCRIPT ERROR|Parse Error' /tmp/shell-log.txt; then exit 1; fi
-          cp /tmp/shell-lab/source-audit.json /tmp/shell-lab/scalp_shell.gdshader /tmp/shell-lab/compare.gd "$HORIZON_REVIEW/"
+          cp /tmp/godot-version.txt /tmp/shell-lab/source-audit.json /tmp/shell-lab/scalp_shell.gdshader /tmp/shell-lab/compare.gd "$HORIZON_REVIEW/"
           # Preserve compact standalone test project with static previews for desktop testing.
           cd /tmp/shell-lab
           zip -q "$HORIZON_REVIEW/horizon-hair-shell-lab.zip" project.godot compare.gd scalp_shell.gdshader *.glb
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: horizon-hair-shell-001-review
+          name: horizon-hair-shell-001-godot48-review
           path: review/hair-shell-001/
           if-no-files-found: warn
           retention-days: 7
