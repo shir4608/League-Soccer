@@ -1,4 +1,4 @@
-name: Horizon Anatomy Sculpt - Athlete Angular
+name: Horizon Hair Studio - Textured Crop 001
 on:
   push:
     branches: [horizon-blender-lab]
@@ -9,7 +9,7 @@ permissions:
 jobs:
   mpfb:
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    timeout-minutes: 40
     steps:
       - name: Install official Blender 4.2 LTS
         run: |
@@ -737,28 +737,203 @@ jobs:
            'nose-point-width':.05,'nose-nostrils-width':-.10,'brow-angle':-.32,
            'mouth-lowerlip-volume':-.23,'asym-nose-1':-.20})
           }
-          # Baseline and two progressive levels of the same athlete, identical materials and hair.
-          angular=variants['03-athlete-angular']
-          refinement={'orbital-ridge':.40,'mandible-angle':.45,'forehead-temple':-.20,
-           'forehead-projection':.08,'nose-bridge-curve':.24,'nose-hump':.18,
-           'nose-width1':.15,'nose-width2':-.18,'nose-width3':.08,'nose-tip-elevation':-.10,
-           'chin-jaw-drop':.18,'chin-prognathism':.16,'mouth-upperlip-volume':-.12,'mouth-scale-horiz':.14}
-          strong={k:max(-.85,min(.85,v*1.65)) for k,v in refinement.items()}
-          studies={'00-angular-baseline':angular,'01-anatomy':dict(angular,**refinement),
-           '02-anatomy-strong':dict(angular,**strong)}
-          results={}
-          for label,recipe in studies.items():
-              weights=apply_recipe(recipe)
-              results[label]={'controls':recipe,'weights':weights}
-              for deg in (0,40,90):render_angle(label,deg)
-          apply_recipe(studies['01-anatomy'])
-          audit={'controls':len(controls),'morphs':len(exported),'recipes':results,
-           'groom':'short04','skin':'young_caucasian_male2','custom_fields':['orbital-ridge','mandible-angle'],
-           'scope':'Blender review, not Godot integration'}
-          (out/'anatomy-audit.json').write_text(json.dumps(audit,indent=2))
-          print('HORIZON_ANATOMY_AUDIT',json.dumps(audit))
+          # HORIZON Hair Studio 001: editable guide curves -> game-ready textured cards.
+          # Native Blender tool, no external add-on dependency. Keep the original groom for A/B.
+          import random, numpy as np
+          from mathutils.bvhtree import BVHTree
+          from mathutils.geometry import barycentric_transform
+          rng=random.Random(27031)
+          star={'head-scale-depth':.045,'head-scale-horiz':-.04,'head-scale-vert':-.075,
+           'chin-height':-.10,'chin-width':.10,'chin-bones':.14,'chin-cleft':.035,
+           'nose-nostrils-width':-.10,'nose-point-width':-.085,'nose-scale-depth':.08,'nose-scale-horiz':-.17,
+           'mouth-cupidsbow-width':.08,'mouth-lowerlip-height':-.025,'mouth-lowerlip-volume':.04,'mouth-lowerlip-width':.06,
+           'cheek-bones':.29,'cheek-volume':.15,'cheek-inner':.06,'eye-scale':.09,'eye-height1':.14,
+           'eye-height2':.035,'eye-height3':.10,'eye-trans':.10,'eye-vertical':.035,
+           'brow-height':.21,'brow-angle':.17,'brow-depth':-.15,'jaw-asym-1':.025,
+           'asym-nose-1':-.035,'asym-mouth-1':.025,'forehead-projection':.06,'forehead-temple':.07,
+           'nose-bridge-curve':-.085,'nose-hump':-.05,'nose-width1':-.07,'nose-width2':-.11,'nose-width3':-.06,
+           'nose-tip-elevation':.11,'chin-jaw-drop':-.045,'chin-prognathism':-.025,
+           'mouth-upperlip-volume':.025,'mouth-scale-horiz':.19,'orbital-ridge':-.17,'mandible-angle':.20}
+          study_dir=out/'hair-studio';study_dir.mkdir(exist_ok=True)
+          apply_recipe(star)
+          for stem,obj in hair_library.items():
+              obj.hide_render=stem!='short02';obj.hide_set(stem!='short02')
+          for deg in (0,40,90):render_angle('00-original',deg)
+          # Start from neutral head topology; use actual scalp intersections, not an ellipsoid cap.
+          apply_recipe({})
+          neutral=[v.co.copy() for v in head.data.shape_keys.key_blocks[0].data]
+          head.data.calc_loop_triangles()
+          triangles=[tuple(t.vertices) for t in head.data.loop_triangles]
+          tree=BVHTree.FromPolygons(neutral,triangles,all_triangles=True)
+          center=Vector((0,-.055,1.632))
+          def ray_direction(phi,theta):
+              return Vector((math.sin(theta)*math.sin(phi),-math.sin(theta)*math.cos(phi),math.cos(theta)))
+          def scalp(d):
+              d=d.normalized()
+              p,n,i,dist=tree.ray_cast(center+d*.30,-d,.30)
+              if p is None:raise RuntimeError('Scalp ray missed')
+              tri=triangles[i]
+              w=barycentric_transform(p,*(neutral[j] for j in tri),Vector((1,0,0)),Vector((0,1,0)),Vector((0,0,1)))
+              w=tuple(float(x) for x in w)
+              if n.dot(d)<0:n=-n
+              return p,n,tri,w
+          def boundary(phi):
+              # Low taper at temples/nape, irregular rather than a ruler-straight hairline.
+              f=math.cos(phi)
+              return math.radians(62+24*(1-f)+5*math.sin(phi)**2+1.7*math.sin(phi*7)+.8*math.sin(phi*19))
+          # Generate four different alpha strand strips in a shared 1024x512 atlas.
+          # Thin translucent edge strands and slightly varied brown fiber tones.
+          W,H=1024,512
+          atlas=np.zeros((H,W,4),dtype=np.float32)
+          yy,xx=np.mgrid[0:H,0:W//4]
+          u=(xx+.5)/(W//4);v=(yy+.5)/H
+          for tile in range(4):
+              alpha=np.zeros_like(u);rgb=np.zeros((*u.shape,3),dtype=np.float64)
+              for j in range(32):
+                  root=.07+.86*(j+.5)/32+rng.uniform(-.013,.013)
+                  tip=.5+(root-.5)*rng.uniform(.16,.90)+rng.uniform(-.045,.045)
+                  end=rng.uniform(.70,1.02)
+                  path=root+(tip-root)*v+.024*np.sin(v*math.pi*1.8+rng.uniform(0,6.28))*v
+                  width=rng.uniform(.010,.025)*(1-.70*v)
+                  strand=np.exp(-((u-path)/np.maximum(width,.002))**2*1.8)
+                  strand*=np.clip((end-v)*45,0,1)*np.clip(v*80+0.55,0,1)
+                  tone=rng.uniform(.7,1.45)
+                  color=np.array([.115,.066,.035])*tone
+                  rgb+=strand[...,None]*color
+                  alpha+=strand
+              color=rgb/np.maximum(alpha[...,None],1e-5)
+              # Alpha is intentionally cut out near card borders and tips.
+              tex=np.concatenate([np.clip(color,0,1),np.clip(alpha*.91,0,1)[...,None]],axis=2)
+              atlas[:,tile*256:(tile+1)*256]=tex
+          image=bpy.data.images.new('HorizonHairStrands',width=W,height=H,alpha=True)
+          image.pixels.foreach_set(atlas.astype(np.float32).ravel())
+          image.filepath_raw=str(study_dir/'crop-strands.png');image.file_format='PNG';image.save()
+          image=bpy.data.images.load(str(study_dir/'crop-strands.png'),check_existing=False)
+          image.pack()
+          mat=bpy.data.materials.new('HorizonCropHairCards');mat.use_nodes=True
+          nt=mat.node_tree;b=principal(mat)
+          tex=nt.nodes.new('ShaderNodeTexImage');tex.image=image
+          nt.links.new(tex.outputs['Color'],b.inputs['Base Color'])
+          nt.links.new(tex.outputs['Alpha'],b.inputs['Alpha'])
+          scalar(b,'Roughness',.78);scalar(b,'Specular IOR Level',.24);scalar(b,'Metallic',0)
+          mat.use_backface_culling=False
+          # Native Blender guide splines retain individual editable paths for inspection.
+          guides=bpy.data.curves.new('HorizonCropEditableGuides','CURVE')
+          guides.dimensions='3D'
+          guide_obj=bpy.data.objects.new('HorizonCropGuides',guides)
+          bpy.context.collection.objects.link(guide_obj);guide_obj.matrix_world=head.matrix_world.copy()
+          guide_obj.hide_render=True;guide_obj.hide_set(True)
+          verts=[];faces=[];uvs=[];anchors=[];card_counts={'taper':0,'top':0}
+          def add_card(phi,theta,top):
+              d=ray_direction(phi,theta)
+              p,n,tri,w=scalp(d)
+              # Sweep forward with a small lateral bias and irregular individual directions.
+              flow=Vector((.28,-1,-.10)) if top else Vector((.06,-.28,-1))
+              flow-=d*flow.dot(d)
+              if flow.length<1e-5:flow=Vector((1,0,0))
+              flow.normalize()
+              side=d.cross(flow).normalized()
+              flow=(flow+side*rng.uniform(-.32,.32)).normalized()
+              travel=rng.uniform(.22,.48) if top else rng.uniform(.065,.18)
+              width=rng.uniform(.0038,.0078) if top else rng.uniform(.0026,.0050)
+              lift=rng.uniform(.008,.019) if top else rng.uniform(.0015,.004)
+              segments=5 if top else 3
+              path=[];mapping=[]
+              for step in range(segments+1):
+                  t=step/segments
+                  q=(d+flow*(travel*t)).normalized()
+                  th=math.acos(max(-1,min(1,q.z)));ph=math.atan2(q.x,-q.y)
+                  limit=boundary(ph)+(math.radians(7) if top else math.radians(1.5))
+                  if th>limit:q=ray_direction(ph,limit)
+                  loc,nor,ids3,weights3=scalp(q)
+                  h=.0005+lift*math.sin(math.pi*t*.90)
+                  if top:h+=.0025*(1-t)
+                  path.append(loc+nor*h)
+                  mapping.append((nor,ids3,weights3))
+              if (path[-1]-path[0]).length<.003:return
+              spline=guides.splines.new('POLY');spline.points.add(len(path)-1)
+              for point,loc in zip(spline.points,path):point.co=(*loc,1)
+              start=len(verts);tile=rng.randrange(4)
+              for j,loc in enumerate(path):
+                  t=j/segments;nor,ids3,weights3=mapping[j]
+                  tangent=path[min(j+1,segments)]-path[max(0,j-1)]
+                  lateral=nor.cross(tangent)
+                  if lateral.length<1e-7:lateral=side.copy()
+                  lateral.normalize()
+                  half=width*(.8+.4*math.sin(math.pi*t))*(1-.64*t)
+                  for sign in (-1,1):
+                      verts.append(loc+lateral*half*sign)
+                      anchors.append((ids3,weights3))
+                      u0=.012 if sign<0 else .988
+                      uvs.append(((tile+u0)/4,t*.985+.0075))
+                  if j<segments:faces.append((start+j*2,start+j*2+1,start+j*2+3,start+j*2+2))
+              card_counts['top' if top else 'taper']+=1
+          # Stratified coverage over the scalp; staggered grid avoids rows of identical locks.
+          for ring in range(1,19):
+              frac=ring/18
+              count=max(9,int(96*math.sin(frac*1.5)))
+              for k in range(count):
+                  phi=2*math.pi*(k+(ring%2)*.5+rng.uniform(-.38,.38))/count
+                  theta=boundary(phi)*max(.015,min(1,(ring+rng.uniform(-.42,.42))/18))
+                  add_card(phi,theta,False)
+          # Top locks and textured fringe. Vary crown lengths, don't cover the eyes.
+          for k in range(430):
+              phi=rng.uniform(0,2*math.pi)
+              theta=math.acos(1-rng.random()*(1-math.cos(math.radians(62))))
+              if theta<boundary(phi)-.08:add_card(phi,theta,True)
+          assert len(verts)>5000 and len(verts)<26000,(len(verts),card_counts)
+          mesh_h=bpy.data.meshes.new('HorizonTexturedCropMesh')
+          mesh_h.from_pydata(verts,[],faces);mesh_h.update()
+          hair=bpy.data.objects.new('HorizonTexturedCrop',mesh_h)
+          bpy.context.collection.objects.link(hair);hair.matrix_world=head.matrix_world.copy()
+          mesh_h.materials.append(mat)
+          uv=mesh_h.uv_layers.new(name='UVMap')
+          for poly in mesh_h.polygons:
+              poly.use_smooth=True
+              for li in poly.loop_indices:uv.data[li].uv=uvs[mesh_h.loops[li].vertex_index]
+          hair.shape_key_add(name='Basis')
+          # Transfer every facial shape by barycentric scalp anchors, including zero deltas.
+          head_keys=head.data.shape_keys.key_blocks
+          max_move={}
+          for name in exported:
+              source=head_keys[name]
+              deltas=[a.co-b for a,b in zip(source.data,neutral)]
+              sk=hair.shape_key_add(name=name)
+              max_d=0
+              for j,(tri,w) in enumerate(anchors):
+                  delta=sum((deltas[i]*weight for i,weight in zip(tri,w)),Vector((0,0,0)))
+                  sk.data[j].co=verts[j]+delta;max_d=max(max_d,delta.length)
+              sk.value=0;max_move[name]=max_d
+          assert len(hair.data.shape_keys.key_blocks)-1==len(exported)
+          assert max(max_move.values())>.001
+          objects.append(hair)
+          for obj in hair_library.values():obj.hide_render=True;obj.hide_set(True)
+          hair.hide_set(False);hair.hide_render=False
+          # Export neutral cards separately; set the game material to alpha cutout in GLB.
+          apply_recipe({})
+          bpy.ops.object.select_all(action='DESELECT');hair.select_set(True);bpy.context.view_layer.objects.active=hair
+          hair_file=study_dir/'textured-crop.glb'
+          bpy.ops.export_scene.gltf(filepath=str(hair_file),export_format='GLB',use_selection=True,export_apply=False,export_morph=True,export_animations=False)
+          blob=hair_file.read_bytes();size,typ=struct.unpack_from('<I4s',blob,12)
+          g=json.loads(blob[20:20+size])
+          assert len(g['meshes'])==1 and set(g['meshes'][0].get('extras',{}).get('targetNames',[]))==set(exported)
+          assert g.get('images') and g.get('materials')
+          for m in g['materials']:
+              m['alphaMode']='MASK';m['alphaCutoff']=.32;m['doubleSided']=True
+              assert m.get('pbrMetallicRoughness',{}).get('baseColorTexture')
+          j=json.dumps(g,separators=(',',':')).encode();j+=b' '*((-len(j))%4)
+          tail=blob[20+size:]
+          hair_file.write_bytes(struct.pack('<4sII',b'glTF',2,20+len(j)+len(tail))+struct.pack('<I4s',len(j),b'JSON')+j+tail)
+          apply_recipe(star)
+          for deg in (0,40,90,180):render_angle('01-textured-crop',deg)
+          audit={'hair':'Textured Crop 001','method':'native Blender guide curves and textured hair cards',
+           'cards':card_counts,'vertices':len(verts),'quads':len(faces),'morphs':len(exported),
+           'max_morph_displacement':max(max_move.values()),'atlas':[W,H],'alpha_cutoff':.32,
+           'preset':star,'scope':'Blender review and standalone GLB; mobile performance and Godot integration not tested'}
+          (study_dir/'hair-audit.json').write_text(json.dumps(audit,indent=2))
+          print('HORIZON_HAIR_STUDIO',json.dumps(audit))
           bpy.ops.file.pack_all()
-          bpy.ops.wm.save_as_mainfile(filepath=str(out/'horizon-anatomy-studio.blend'))
+          bpy.ops.wm.save_as_mainfile(filepath=str(out/'horizon-hair-studio.blend'))
           PY
           blender --background --python-exit-code 1 --python /tmp/mpfb_test.py
       - uses: actions/upload-artifact@v4
