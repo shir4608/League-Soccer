@@ -264,7 +264,7 @@ jobs:
                           camera.look_at(center,Vector3.UP)
                           await capture(label+("-after-" if mode==1 else "-before-")+str(degree)+".png")
                   report[label] = {"layers":layer_count,"shell_length_m":length_m,
-                      "scalp_surfaces":scalp.mesh.get_surface_count(),"rendering_method":RenderingServer.get_current_rendering_method(),
+                      "scalp_surfaces":scalp.mesh.get_surface_count(),"configured_rendering_method":str(ProjectSettings.get_setting("rendering/renderer/rendering_method")),
                       "physics":false}
                   print("HORIZON_GODOT_SHELL ",label," ",JSON.stringify(report[label]))
                   model.queue_free()
@@ -280,8 +280,10 @@ jobs:
           LIBGL_ALWAYS_SOFTWARE: "1"
         run: |
           export HORIZON_REVIEW="$PWD/review/hair-shell-001"
-          godot --headless --path /tmp/shell-lab --editor --import --quit
-          timeout 240 xvfb-run -a -s "-screen 0 800x800x24" godot --path /tmp/shell-lab --rendering-method gl_compatibility --script res://compare.gd 2>&1 | tee /tmp/shell-log.txt
+          set -o pipefail
+          godot --headless --path /tmp/shell-lab --editor --import --quit 2>&1 | tee /tmp/shell-import.txt
+          if grep -E 'SCRIPT ERROR|Parse Error' /tmp/shell-import.txt; then exit 1; fi
+          timeout 240 xvfb-run -a -s "-screen 0 800x800x24" godot --path /tmp/shell-lab --audio-driver Dummy --rendering-method gl_compatibility --script res://compare.gd 2>&1 | tee /tmp/shell-log.txt
           test -f "$HORIZON_REVIEW/godot-shell-audit.json"
           test "$(find "$HORIZON_REVIEW" -name '*.png' | wc -l)" -eq 18
           if grep -E 'SHADER ERROR|SCRIPT ERROR|Parse Error' /tmp/shell-log.txt; then exit 1; fi
