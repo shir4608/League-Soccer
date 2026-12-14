@@ -123,7 +123,12 @@ for m in original_materials:
 for i,m in enumerate(review_mats): mesh.materials[i]=m
 scene=bpy.context.scene
 scene.render.engine="CYCLES"
-scene.cycles.samples=32
+scene.cycles.samples=64
+# Ubuntu Blender package is compiled without OpenImageDenoiser.
+scene.cycles.use_denoising=False
+for layer in scene.view_layers:
+    if hasattr(layer.cycles,"use_denoising"):
+        layer.cycles.use_denoising=False
 scene.render.resolution_x=720
 scene.render.resolution_y=840
 scene.render.resolution_percentage=100
