@@ -1,0 +1,37 @@
+name: Horizon WK004 Reconstruction D
+on:
+  push:
+    branches: [horizon-wk004-reconstruction-d]
+    paths: ['.github/workflows/horizon-wk004-reconstruction-d.yml', 'horizon_art_lab/wk004_reconstruction_d.py', 'WK004-Blender-Source.zip']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  sculpt:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - name: Verify and extract original source
+        run: |
+          unzip -t WK004-Blender-Source.zip
+          unzip -q WK004-Blender-Source.zip -d wk004-input
+          python3 -m py_compile horizon_art_lab/wk004_reconstruction_d.py
+      - name: Install Blender
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y blender python3-numpy
+          blender --version
+      - name: Sculpt and render
+        run: |
+          set -o pipefail
+          blender --background --python-exit-code 1 --python horizon_art_lab/wk004_reconstruction_d.py 2>&1 | tee wk004-blender.log
+      - name: Upload review
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: Horizon-WK004-Reconstruction-D
+          path: |
+            wk004-review/
+            wk004-blender.log
+          if-no-files-found: warn
