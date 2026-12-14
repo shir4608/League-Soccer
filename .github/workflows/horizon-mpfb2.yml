@@ -1,4 +1,4 @@
-name: Horizon Hair Studio - Crop 002
+name: Horizon Hair DNA - Fringe and Quiff
 on:
   push:
     branches: [horizon-blender-lab]
@@ -795,7 +795,7 @@ jobs:
           grain=random_np.random(u.shape)
           fiber=.5+.5*np.cos(2*math.pi*(u*290+.9*np.sin(v*8+phi)+.4*np.sin(v*27+phi*4)))
           tone=(.78+.25*fiber+.12*grain)*(1+.17*v)
-          basecolor=np.array([.043,.023,.012])
+          basecolor=np.array([.065,.036,.019])
           atlas[512:,:,:3]=tone[...,None]*basecolor
           # Fine coverage noise at the edge, but continuous dense coverage across crown.
           atlas[512:,:,3]=np.clip(fade*1.18-(grain-.5)*.18*(1-fade),0,1)
@@ -812,8 +812,8 @@ jobs:
                   width=rng.uniform(.010,.019)*(1-.57*v)
                   coverage=np.exp(-((u-path)/np.maximum(width,.002))**2*1.4)
                   coverage*=np.clip((end-v)*55,0,1)
-                  tone=rng.uniform(.65,1.55)*(.72+.39*v)
-                  rgb+=coverage[...,None]*np.array([.052,.029,.014])*tone[...,None]
+                  tone=rng.uniform(.62,1.64)*(.64+.58*v)
+                  rgb+=coverage[...,None]*np.array([.084,.047,.025])*tone[...,None]
                   a+=coverage
               color=np.where(a[...,None]>1e-5,rgb/np.maximum(a[...,None],1e-5),basecolor)
               edge=np.clip(np.minimum(u,1-u)*38,0,1)
@@ -821,7 +821,7 @@ jobs:
               atlas[:512,tile*256:(tile+1)*256]=np.concatenate([np.clip(color,0,1),alpha[...,None]],axis=2)
           image=bpy.data.images.new('HorizonCrop002Atlas',width=W,height=H,alpha=True)
           image.pixels.foreach_set(atlas.astype(np.float32).ravel())
-          image.filepath_raw=str(study_dir/'crop-002-atlas.png');image.file_format='PNG';image.save()
+          image.filepath_raw=str(study_dir/'hair-dna-003-atlas.png');image.file_format='PNG';image.save()
           image=bpy.data.images.load(str(study_dir/'crop-002-atlas.png'),check_existing=False)
           image.pack()
           mat=bpy.data.materials.new('HorizonCrop002Hair');mat.use_nodes=True
@@ -834,19 +834,26 @@ jobs:
           mat.use_backface_culling=False
           head_keys=head.data.shape_keys.key_blocks
           morph_deltas={name:[a.co-b for a,b in zip(head_keys[name].data,neutral)] for name in exported}
-          # Three carefully related silhouettes, all on the exact same face.
+          # HORIZON Hair DNA 003. Two original, deliberately different silhouettes:
+          # fringe sweeps toward forehead and falls; quiff rises at front and combs backward.
+          # Same scalp and identical STAR face, camera and lighting for comparison.
           specs={
-           '01-clean':{'seed':201,'volume':.0055,'extra':.0038,'sweep':.55,'spread':.10,'travel':.37,'width':.0070,'top_rings':9},
-           '02-star':{'seed':202,'volume':.0080,'extra':.0070,'sweep':.32,'spread':.19,'travel':.44,'width':.0081,'top_rings':10},
-           '03-messy':{'seed':203,'volume':.0070,'extra':.0085,'sweep':.12,'spread':.36,'travel':.41,'width':.0074,'top_rings':10}
+           '01-messy-fringe':{'seed':301,'style':'fringe','volume':.010,'front_volume':.009,
+              'sweep':.22,'spread':.27,'travel':.66,'width':.0065,'top_rings':10,'wave':.10},
+           '02-modern-quiff':{'seed':302,'style':'quiff','volume':.009,'front_volume':.022,
+              'sweep':.43,'spread':.085,'travel':.69,'width':.0062,'top_rings':10,'wave':.037}
           }
           def hairline(phi):
-              # The temple boundary rises above the ear; the rear follows the nape.
-              return boundary(phi)-math.radians(5*math.exp(-((abs(math.atan2(math.sin(phi),math.cos(phi)))-1.57)/.33)**2))
+              angle=math.atan2(math.sin(phi),math.cos(phi))
+              return boundary(phi)-math.radians(5*math.exp(-((abs(angle)-1.57)/.33)**2))
           def shell_height(phi,theta,spec):
-              crown=max(0,1-(theta/1.38)**2)**1.6
-              front=.78+.22*math.cos(phi)
-              return .00065+spec['volume']*crown*front
+              crown=max(0,1-(theta/1.27)**2)**1.8
+              front=max(0,math.cos(phi))**3
+              if spec['style']=='quiff':
+                  front_mass=math.exp(-((theta-.59)/.37)**2)*front
+              else:
+                  front_mass=math.exp(-((theta-.73)/.34)**2)*front
+              return .00065+spec['volume']*crown+spec['front_volume']*.68*front_mass
           def build_crop(label,spec):
               rng=random.Random(spec['seed'])
               verts=[];faces=[];uvs=[];anchors=[]
@@ -878,28 +885,53 @@ jobs:
               def card(phi,theta,kind):
                   d=ray_direction(phi,theta)
                   top=kind!='transition'
-                  flow=Vector((spec['sweep'],-1,-.10)) if top else Vector((.05,-.16,-1))
+                  quiff=spec['style']=='quiff'
+                  if not top:
+                      flow=Vector((.08,.12,-1))
+                  elif quiff:
+                      # Roots at the front lift up, then flow back and to one side.
+                      flow=Vector((spec['sweep'],1,.26))
+                  else:
+                      # Crown flows forwards, with softly waved strands across the forehead.
+                      flow=Vector((spec['sweep'],-1,-.16))
                   flow-=d*flow.dot(d)
                   if flow.length<1e-5:flow=Vector((1,0,0))-d*d.x
                   flow.normalize();side=d.cross(flow).normalized()
-                  jitter=spec['spread'] if top else .12
-                  flow=(flow+side*rng.uniform(-jitter,jitter)).normalized()
-                  travel=spec['travel']*rng.uniform(.78,1.22) if top else rng.uniform(.15,.23)
-                  if kind=='fringe':travel*=.72
-                  width=spec['width']*rng.uniform(.82,1.24) if top else rng.uniform(.0044,.0060)
-                  lift=spec['extra']*rng.uniform(.72,1.23) if top else rng.uniform(.0007,.002)
-                  segments=6 if top else 4
+                  spread=spec['spread'] if top else .08
+                  flow=(flow+side*rng.uniform(-spread,spread)).normalized()
+                  travel=spec['travel']*rng.uniform(.81,1.18) if top else rng.uniform(.16,.25)
+                  if kind=='fringe':travel*=.84 if quiff else .92
+                  width=spec['width']*rng.uniform(.78,1.25) if top else rng.uniform(.0042,.0058)
+                  segments=9 if top else 5
                   path=[];mapping=[]
+                  phase=rng.uniform(-.45,.45)
+                  front=max(0,math.cos(phi))**2
                   for j in range(segments+1):
                       t=j/segments
-                      q=(d+flow*travel*t+side*.035*math.sin(t*math.pi)*rng.uniform(.85,1.15)).normalized()
+                      wave=spec['wave']*math.sin(t*math.pi*2+phase)*math.sin(math.pi*t)
+                      q=(d+flow*travel*t+side*wave).normalized()
                       th=math.acos(max(-1,min(1,q.z)));ph=math.atan2(q.x,-q.y)
-                      limit=hairline(ph)+(math.radians(4.0) if kind=='fringe' else -.025)
+                      # Only the fringe can hang beyond the base hairline, and only in front.
+                      extension=(.20+.07*math.sin(phi*6)) if (not quiff and top and math.cos(ph)>.55) else -.018
+                      limit=hairline(ph)+extension
                       if th>limit:q=ray_direction(ph,limit);th=limit
                       loc,nor,ids3,weights3=scalp(q)
-                      h=shell_height(ph,th,spec)+.0006+lift*math.sin(math.pi*t*.94)
-                      if kind=='fringe':h-=.0013*t
-                      path.append(loc+nor*h);mapping.append((nor,ids3,weights3))
+                      shell=shell_height(ph,th,spec)
+                      if not top:
+                          h=shell+.00045+.0014*math.sin(math.pi*t*.95)
+                          loc=loc+nor*h
+                      elif quiff:
+                          # Pompadour-like arch, not a spike: lift strongest at front and taper to crown.
+                          arch=math.sin(math.pi*t)**1.15
+                          rise=(.004+.020*front*math.exp(-((theta-.67)/.40)**2))*arch
+                          loc=loc+nor*(shell+.0015+.004*arch)+Vector((0,0,rise))
+                      else:
+                          # Long irregular fringe follows crown and drops towards forehead.
+                          arch=math.sin(math.pi*t*.94)
+                          lift=(.004+.004*front)*arch
+                          drop=.0035*front*t**3 if kind=='fringe' else .0018*front*t**3
+                          loc=loc+nor*(shell+.0012+lift)+Vector((0,0,-drop))
+                      path.append(loc);mapping.append((nor,ids3,weights3))
                   if (path[-1]-path[0]).length<.003:return
                   spline=guides.splines.new('POLY');spline.points.add(len(path)-1)
                   for point,loc in zip(spline.points,path):point.co=(*loc,1)
@@ -910,31 +942,34 @@ jobs:
                       lateral=nor.cross(tangent)
                       if lateral.length<1e-7:lateral=side.copy()
                       lateral.normalize()
-                      half=width*(.82+.27*math.sin(math.pi*t))*(1-.57*t)
-                      for sign in (-1,1):
-                          # A shallow arch gives clumps volume without spiky upright cards.
-                          vertex(loc+lateral*half*sign-nor*.00045,ids3,weights3,
-                                 ((tile+(.012 if sign<0 else .988))/4,.002+t*.494))
-                      if j<segments:faces.append((start+j*2,start+j*2+1,start+j*2+3,start+j*2+2))
+                      half=width*(.84+.23*math.sin(math.pi*t))*(1-.67*t)
+                      # Three-column cross section: curved lock, not flat overlapping scales.
+                      for sign in (-1,0,1):
+                          arch=.0012*(1-t*.75) if sign==0 else -.00055
+                          vertex(loc+lateral*half*sign+nor*arch,ids3,weights3,
+                              ((tile+.5+sign*.488)/4,.002+t*.494))
+                      if j<segments:
+                          a=start+j*3
+                          faces.extend([(a,a+1,a+4,a+3),(a+1,a+2,a+5,a+4)])
                   cards[kind]+=1
-              # No isolated lower-side cards: taper is produced by the continuous scalp layer.
+              # Short directional transition hair, distinct from the sculpted top.
               for ring in range(3):
                   count=24
                   for k in range(count):
-                      phi=2*math.pi*(k+(ring%2)*.5+rng.uniform(-.21,.21))/count
-                      theta=hairline(phi)*(.56+ring*.087+rng.uniform(-.023,.023))
+                      phi=2*math.pi*(k+(ring%2)*.5+rng.uniform(-.19,.19))/count
+                      theta=hairline(phi)*(.57+ring*.084+rng.uniform(-.022,.022))
                       if theta>.72:card(phi,theta,'transition')
-              # Ordered, slightly staggered crown roots and aligned comb direction.
               for r in range(1,spec['top_rings']+1):
                   frac=r/spec['top_rings']
                   count=max(8,int(37*math.sin(frac*1.44)))
                   for k in range(count):
-                      phi=2*math.pi*(k+(r%2)*.5+rng.uniform(-.29,.29))/count
-                      theta=(.085+.91*frac)+rng.uniform(-.036,.036)
+                      phi=2*math.pi*(k+(r%2)*.5+rng.uniform(-.22,.22))/count
+                      theta=.085+.91*frac+rng.uniform(-.032,.032)
                       if theta<hairline(phi)-.11:card(phi,theta,'top')
-              for k in range(27):
-                  phi=-.79+1.58*(k+.5)/27+rng.uniform(-.018,.018)
-                  theta=hairline(phi)-rng.uniform(.19,.30)
+              # Extra front locks: quiff begins at the hairline, fringe begins farther back.
+              for k in range(36):
+                  phi=-.89+1.78*(k+.5)/36+rng.uniform(-.018,.018)
+                  theta=hairline(phi)-rng.uniform(.075,.14) if spec['style']=='quiff' else hairline(phi)-rng.uniform(.23,.41)
                   card(phi,theta,'fringe')
               total=sum(cards.values())
               assert 250<=total<=450,(label,cards)
@@ -986,14 +1021,14 @@ jobs:
               for deg in (0,40,90,180):render_angle(label,deg)
               hair.hide_render=True;hair.hide_set(True)
           apply_recipe(star)
-          new_hairs['02-star'].hide_render=False;new_hairs['02-star'].hide_set(False)
-          audit={'hair':'Crop 002','method':'continuous scalp foundation + groomed alpha cards',
+          new_hairs['02-modern-quiff'].hide_render=False;new_hairs['02-modern-quiff'].hide_set(False)
+          audit={'hair':'Hair DNA 003','method':'scalp foundation + curved directional locks','hair_dna':specs,
            'variants':audit_variants,'atlas':[W,H],'alpha_cutoff':.26,'preset':star,
            'scope':'Blender render review and separate GLBs. Game alpha cutout quality, clipping under animation, and mobile performance require Godot testing.'}
           (study_dir/'hair-audit.json').write_text(json.dumps(audit,indent=2))
-          print('HORIZON_HAIR_STUDIO_002',json.dumps(audit),flush=True)
+          print('HORIZON_HAIR_DNA_003',json.dumps(audit),flush=True)
           bpy.ops.file.pack_all()
-          bpy.ops.wm.save_as_mainfile(filepath=str(out/'horizon-hair-studio-002.blend'))
+          bpy.ops.wm.save_as_mainfile(filepath=str(out/'horizon-hair-dna-003.blend'))
           PY
           blender --background --python-exit-code 1 --python /tmp/mpfb_test.py
       - uses: actions/upload-artifact@v4
