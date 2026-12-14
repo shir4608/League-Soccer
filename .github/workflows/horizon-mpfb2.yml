@@ -1,4 +1,4 @@
-name: Horizon Character Art Polish - Athlete 001
+name: Horizon Anatomy Sculpt - Athlete Angular
 on:
   push:
     branches: [horizon-blender-lab]
@@ -207,6 +207,48 @@ jobs:
               for i in range(1,count+1):
                   add_control('Asymmetry',group.title()+' '+str(i),'asym-'+group+'-'+str(i),
                               ['asym-'+group+'-'+str(i)+'-l'],['asym-'+group+'-'+str(i)+'-r'],'asym')
+          # Expand from the verified installed target inventory, not invented target filenames.
+          for region,label,ident,folder,neg,pos in [
+           ('Brows','Forehead projection','forehead-projection','forehead','forehead-trans-backward','forehead-trans-forward'),
+           ('Brows','Temple contour','forehead-temple','forehead','forehead-temple-decr','forehead-temple-incr'),
+           ('Nose','Bridge profile','nose-bridge-curve','nose','nose-curve-concave','nose-curve-convex'),
+           ('Nose','Bridge hump','nose-hump','nose','nose-hump-decr','nose-hump-incr'),
+           ('Nose','Upper bridge width','nose-width1','nose','nose-width1-decr','nose-width1-incr'),
+           ('Nose','Middle bridge width','nose-width2','nose','nose-width2-decr','nose-width2-incr'),
+           ('Nose','Lower nose width','nose-width3','nose','nose-width3-decr','nose-width3-incr'),
+           ('Nose','Tip elevation','nose-tip-elevation','nose','nose-point-down','nose-point-up'),
+           ('Jaw','Jaw drop','chin-jaw-drop','chin','chin-jaw-drop-decr','chin-jaw-drop-incr'),
+           ('Jaw','Chin projection','chin-prognathism','chin','chin-prognathism-decr','chin-prognathism-incr'),
+           ('Mouth','Upper lip fullness','mouth-upperlip-volume','mouth','mouth-upperlip-volume-decr','mouth-upperlip-volume-incr'),
+           ('Mouth','Mouth width','mouth-scale-horiz','mouth','mouth-scale-horiz-decr','mouth-scale-horiz-incr')]:
+              add_control(region,label,ident,[neg],[pos],folder)
+          # Two original localized sculpt fields, with compact support and smooth falloff.
+          # MPFB local coordinates: X lateral, -Y anterior, Z vertical, meters.
+          source_keys=human.data.shape_keys.key_blocks
+          basis_local=source_keys[0]
+          phenotype=[v.co.copy() for v in basis_local.data]
+          for k in list(source_keys)[1:]:
+              if k.name in selected or k.mute or abs(k.value)<1e-8: continue
+              for i,p in enumerate(phenotype): p+=(k.data[i].co-k.relative_key.data[i].co)*k.value
+          def falloff(p,c,r):
+              t=sum(((p[j]-c[j])/r[j])**2 for j in range(3))
+              return max(0,1-t)**2
+          for ident,label,region,center,radius,amplitude in [
+           ('orbital-ridge','Orbital ridge','Brows',(.036,-.140,1.638),(.036,.042,.021),(0,-.005,0)),
+           ('mandible-angle','Mandible angle','Jaw',(.057,-.066,1.550),(.033,.075,.040),(.006,-.001,-.003))]:
+              names=[]
+              for sign,suffix in [(-1,'decr'),(1,'incr')]:
+                  name='horizon-'+ident+'-'+suffix
+                  k=human.shape_key_add(name=name,from_mix=False)
+                  changed=0
+                  for i,p in enumerate(phenotype):
+                      q=Vector((abs(p.x),p.y,p.z));w=falloff(q,center,radius)
+                      d=Vector((amplitude[0]*(1 if p.x>=0 else -1),amplitude[1],amplitude[2]))*w*sign
+                      k.data[i].co=basis_local.data[i].co+d
+                      if d.length>1e-5: changed+=1
+                  assert changed>10,(ident,changed)
+                  k.value=0;selected[name]=None;names.append(name)
+              controls.append({'region':region,'id':ident,'label':label,'negative':names[0],'positive':names[1],'min':-1,'max':1})
           assert len(selected)>=12, f'Insufficient facial targets: {len(selected)}'
           for name,p in selected.items():
               if human.data.shape_keys.key_blocks.get(name) is None:
@@ -598,7 +640,7 @@ jobs:
           scene.cycles.samples=48
           scene.render.resolution_x=900
           scene.render.resolution_y=900
-          looks['polish']=('short03','young_caucasian_male2')
+          looks['polish']=('short04','young_caucasian_male2')
           select_look('polish')
           base_recipe=dict(recipes['01-wonderkid'])
           def render_angle(name,deg):
@@ -649,7 +691,7 @@ jobs:
           tint_texture(skin,(.79,.70,.63))
           # Groom retains original coverage/alpha map. Reduce gray specular and tint
           # the existing diffuse texture rather than painting over the strand pattern.
-          groom=hair_library['short03']
+          groom=hair_library['short04']
           groom_materials=[]
           for i,old in enumerate(list(groom.data.materials)):
               if old is None or not old.use_nodes: continue
@@ -695,23 +737,28 @@ jobs:
            'nose-point-width':.05,'nose-nostrils-width':-.10,'brow-angle':-.32,
            'mouth-lowerlip-volume':-.23,'asym-nose-1':-.20})
           }
+          # Baseline and two progressive levels of the same athlete, identical materials and hair.
+          angular=variants['03-athlete-angular']
+          refinement={'orbital-ridge':.40,'mandible-angle':.45,'forehead-temple':-.20,
+           'forehead-projection':.08,'nose-bridge-curve':.24,'nose-hump':.18,
+           'nose-width1':.15,'nose-width2':-.18,'nose-width3':.08,'nose-tip-elevation':-.10,
+           'chin-jaw-drop':.18,'chin-prognathism':.16,'mouth-upperlip-volume':-.12,'mouth-scale-horiz':.14}
+          strong={k:max(-.85,min(.85,v*1.65)) for k,v in refinement.items()}
+          studies={'00-angular-baseline':angular,'01-anatomy':dict(angular,**refinement),
+           '02-anatomy-strong':dict(angular,**strong)}
           results={}
-          for label,recipe in variants.items():
+          for label,recipe in studies.items():
               weights=apply_recipe(recipe)
               results[label]={'controls':recipe,'weights':weights}
-              for deg in (0,40,90): render_angle(label,deg)
-          apply_recipe(athlete)
-          a=math.radians(40);cam.location=target+Vector((math.sin(a),-math.cos(a),.025))*height*2;aim(cam,target)
-          audit={'focus':'Athlete 001','same_groom':'short03','same_skin':'young_caucasian_male2',
-           'baseline':'01-wonderkid prior sculpt','groom_materials':groom_materials,
-           'skin_material':skin.name,'recipes':results,
-           'material_settings':{'skin_roughness':.56,'skin_specular':.25,'skin_tint':[.79,.70,.63],
-           'hair_roughness':.84,'hair_specular':.14,'hair_tint':[.35,.25,.18]},
-           'scope':'Blender visual studies only; procedural tint and bump not yet baked for Godot; existing rig unchanged.'}
-          (out/'art-polish.json').write_text(json.dumps(audit,indent=2))
-          print('HORIZON_ART_POLISH',json.dumps(audit))
+              for deg in (0,40,90):render_angle(label,deg)
+          apply_recipe(studies['01-anatomy'])
+          audit={'controls':len(controls),'morphs':len(exported),'recipes':results,
+           'groom':'short04','skin':'young_caucasian_male2','custom_fields':['orbital-ridge','mandible-angle'],
+           'scope':'Blender review, not Godot integration'}
+          (out/'anatomy-audit.json').write_text(json.dumps(audit,indent=2))
+          print('HORIZON_ANATOMY_AUDIT',json.dumps(audit))
           bpy.ops.file.pack_all()
-          bpy.ops.wm.save_as_mainfile(filepath=str(out/'horizon-athlete-polish.blend'))
+          bpy.ops.wm.save_as_mainfile(filepath=str(out/'horizon-anatomy-studio.blend'))
           PY
           blender --background --python-exit-code 1 --python /tmp/mpfb_test.py
       - uses: actions/upload-artifact@v4
