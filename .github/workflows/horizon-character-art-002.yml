@@ -1,0 +1,415 @@
+name: Horizon Character Art Studio 002 - Local Anatomy and Expression
+on:
+  push:
+    branches: [horizon-blender-lab]
+    paths: ['.github/workflows/horizon-character-art-002.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+jobs:
+  mpfb:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install official Blender 4.2 LTS
+        run: |
+          mkdir -p review
+          archive=blender-4.2.3-linux-x64.tar.xz
+          downloaded=0
+          for base in https://mirror.blender.org/release/Blender4.2 https://download.blender.org/release/Blender4.2 https://ftp.blender.org/release/Blender4.2 https://mirror.nju.edu.cn/blender/blender-release/Blender4.2; do
+            echo "Trying Blender source: $base"
+            rm -f /tmp/blender.tar.xz
+            if curl -fL --retry 1 --connect-timeout 20 --max-time 240 "$base/$archive" -o /tmp/blender.tar.xz && test "$(stat -c%s /tmp/blender.tar.xz)" = 351870156 && xz -t /tmp/blender.tar.xz; then
+              downloaded=1
+              break
+            fi
+          done
+          test "$downloaded" = 1 || { echo "::error::All Blender download sources failed"; exit 1; }
+          tar -xf /tmp/blender.tar.xz -C /tmp
+          echo "/tmp/blender-4.2.3-linux-x64" >> "$GITHUB_PATH"
+      - name: Retrieve verified Fusion candidates
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir -p /tmp/fusion review/character-art-002
+          gh run download 49248395123 --repo "$GITHUB_REPOSITORY" --name horizon-identity-fusion-001-review --dir /tmp/fusion
+          test -n "$(find /tmp/fusion -name 'horizon-identity-fusion-001.blend' -print -quit)"
+      - name: Render controlled material comparisons
+        run: |
+          cat > /tmp/art.py <<'PY'
+          import bpy,json,math
+          import numpy as np
+          from mathutils import Vector
+          from pathlib import Path
+          out=Path.cwd()/'review/character-art-002'
+          audit=json.loads(next(Path('/tmp/fusion').rglob('fusion-audit.json')).read_text())
+          candidates={p['id']:p for p in audit['candidates']}
+          scene=bpy.context.scene;cam=scene.camera
+          head=bpy.data.objects['HorizonFace']
+          eyes=[bpy.data.objects['HorizonEye_'+s] for s in ('l','r')]
+          actors=[o for o in scene.objects if o.type=='MESH' and o.data.shape_keys and o.data.shape_keys.key_blocks.get('fusion-F003')]
+          grooms=[o for o in actors if o.name.startswith('HorizonHair') or '_Hair' in o.name]
+          brows=[o for o in scene.objects if o.type=='MESH' and '-fusion_Brows' in o.name]
+          assert len(brows)==24 and head in actors and all(o in actors for o in eyes)
+          original={o.name:list(o.data.materials) for o in [head]+eyes+brows}
+          def pbr(m):return next(n for n in m.node_tree.nodes if n.type=='BSDF_PRINCIPLED')
+          def scalar(b,k,v):
+              if k not in b.inputs:return
+              for lk in list(b.inputs[k].links):b.id_data.links.remove(lk)
+              b.inputs[k].default_value=v
+          def node(nt,kind):return nt.nodes.new(kind)
+          def connect(nt,a,b):nt.links.new(a,b)
+          def noise(nt,co,scale):
+              n=node(nt,'ShaderNodeTexNoise');n.inputs['Scale'].default_value=scale;n.inputs['Detail'].default_value=2.
+              connect(nt,co,n.inputs['Vector']);return n.outputs['Fac']
+          def ramp(nt,sock,lo,hi):
+              n=node(nt,'ShaderNodeValToRGB')
+              n.color_ramp.elements[0].color=(*lo,1)
+              n.color_ramp.elements[1].color=(*hi,1)
+              connect(nt,sock,n.inputs['Fac']);return n.outputs['Color']
+          def mathn(nt,op,a,b=None):
+              n=node(nt,'ShaderNodeMath');n.operation=op
+              for i,v in enumerate((a,b)):
+                  if v is None:continue
+                  if isinstance(v,bpy.types.NodeSocket):connect(nt,v,n.inputs[i])
+                  else:n.inputs[i].default_value=v
+              return n.outputs[0]
+          def mul(nt,a,b,factor):
+              n=node(nt,'ShaderNodeMixRGB');n.blend_type='MULTIPLY';n.inputs[0].default_value=factor
+              connect(nt,a,n.inputs[1])
+              if isinstance(b,bpy.types.NodeSocket):connect(nt,b,n.inputs[2])
+              else:n.inputs[2].default_value=b
+              return n.outputs[0]
+          def copy(m,name):
+              n=m.copy();n.name=name;n.use_fake_user=True;return n
+          def assign(o,mats):
+              assert len(mats)==len(o.data.materials)
+              for i,m in enumerate(mats):o.data.materials[i]=m
+          def activate(p):
+              for o in actors:
+                  for k in list(o.data.shape_keys.key_blocks)[1:]:k.value=float(k.name==p['baked_key'])
+              name=p['hair']
+              hair=[o for o in grooms if o.name.startswith(name+'_Hair') or o.name=='HorizonHair_'+name]
+              assert len(hair)==1,(name,[o.name for o in grooms])
+              brow=next(o for o in brows if o.name.startswith('%02d-fusion_Brows'%int(p['id'][1:])))
+              for o in grooms+brows:
+                  visible=o==hair[0] or o==brow
+                  o.hide_render=not visible;o.hide_set(not visible)
+              bpy.context.view_layer.update()
+              return hair[0],brow
+          def coords(o):
+              dg=bpy.context.evaluated_depsgraph_get()
+              return np.array([tuple(v.co) for v in o.evaluated_get(dg).data.vertices])
+          def tone(m,p):
+              b=pbr(m);t=b.inputs['Base Color'].links[0].from_node
+              blend=t.inputs[1].links[0].from_node
+              assert t.type=='MIX_RGB' and blend.type=='MIX_RGB'
+              blend.inputs[0].default_value=p['skin_mix']
+              u=p['undertone'];t.inputs[2].default_value=(.88+.06*u,.84,.82-.06*u,1)
+          # Local lip mask uses the native lip morph supports; never moves geometry.
+          keys=head.data.shape_keys.key_blocks
+          basis=np.array([tuple(v.co) for v in keys[0].data])
+          support=np.zeros(len(basis))
+          for k in list(keys)[1:]:
+              if any(x in k.name.lower() for x in ('upperlip','lowerlip','cupidsbow')):
+                  support=np.maximum(support,np.linalg.norm(np.array([tuple(v.co) for v in k.data])-basis,axis=1))
+          lip=bool(support.max()>1e-6)
+          if lip:
+              w=np.clip((support/support.max()-.28)/.44,0,1)
+              attr=head.data.attributes.new('ArtLipMask','FLOAT','POINT')
+              attr.data.foreach_set('value',(w*w*(3-2*w)).astype(np.float32))
+          def skin_art(src,ident):
+              m=copy(src,ident+'_ArtSkin');nt=m.node_tree;b=pbr(m)
+              co=node(nt,'ShaderNodeTexCoord').outputs['Object']
+              fine=noise(nt,co,1500.);broad=noise(nt,co,48.)
+              base=b.inputs['Base Color'].links[0].from_socket
+              color=mul(nt,base,ramp(nt,broad,(.87,.82,.79),(1.06,1.04,1.02)),.34)
+              if lip:
+                  a=node(nt,'ShaderNodeAttribute');a.attribute_name='ArtLipMask'
+                  n=node(nt,'ShaderNodeMixRGB')
+                  connect(nt,a.outputs['Fac'],n.inputs[0]);connect(nt,color,n.inputs[1])
+                  connect(nt,mul(nt,color,(.98,.86,.84,1),1.),n.inputs[2]);color=n.outputs[0]
+              connect(nt,color,b.inputs['Base Color'])
+              connect(nt,ramp(nt,fine,(.46,.46,.46),(.72,.72,.72)),b.inputs['Roughness'])
+              bump=node(nt,'ShaderNodeBump');bump.inputs['Strength'].default_value=.20
+              bump.inputs['Distance'].default_value=.00016
+              connect(nt,fine,bump.inputs['Height'])
+              if b.inputs['Normal'].is_linked:connect(nt,b.inputs['Normal'].links[0].from_socket,bump.inputs['Normal'])
+              connect(nt,bump.outputs['Normal'],b.inputs['Normal'])
+              for k,v in [('Specular IOR Level',.23),('Metallic',0.),('Coat Weight',0.),('Subsurface Weight',.045),('Subsurface Scale',.006)]:scalar(b,k,v)
+              return m
+          def eye_art(src,i,ident):
+              m=copy(src,ident+'_ArtEye_'+str(i));nt=m.node_tree;b=pbr(m)
+              scalar(b,'Roughness',.46 if i==0 else .39)
+              scalar(b,'Specular IOR Level',.21 if i==0 else .26)
+              scalar(b,'Coat Weight',0.)
+              co=node(nt,'ShaderNodeTexCoord').outputs['Generated']
+              if i==0:
+                  connect(nt,ramp(nt,noise(nt,co,7.),(.55,.49,.44),(.79,.76,.72)),b.inputs['Base Color'])
+              elif i==2:
+                  sep=node(nt,'ShaderNodeSeparateXYZ');connect(nt,co,sep.inputs[0])
+                  x=mathn(nt,'SUBTRACT',sep.outputs['X'],.5);z=mathn(nt,'SUBTRACT',sep.outputs['Z'],.5)
+                  a=mathn(nt,'ARCTAN2',z,x)
+                  f=mathn(nt,'SINE',mathn(nt,'ADD',mathn(nt,'MULTIPLY',a,62.),mathn(nt,'MULTIPLY',noise(nt,co,26.),7.)))
+                  f=mathn(nt,'ADD',mathn(nt,'MULTIPLY',f,.5),.5)
+                  # Keep brown iris identity; detail is the isolated comparison.
+                  connect(nt,ramp(nt,f,(.035,.020,.009),(.19,.105,.038)),b.inputs['Base Color'])
+              return m
+          def brow_art(src,ident):
+              m=copy(src,ident+'_ArtBrow');nt=m.node_tree;b=pbr(m)
+              base=b.inputs['Base Color'].links[0].from_socket
+              connect(nt,mul(nt,base,(.78,.75,.70,1),.6),b.inputs['Base Color'])
+              scalar(b,'Roughness',.90);scalar(b,'Specular IOR Level',.09)
+              return m
+          scene.render.resolution_x=768;scene.render.resolution_y=768
+          scene.render.resolution_percentage=100
+          scene.cycles.samples=32;scene.cycles.use_denoising=True
+          scene.render.image_settings.file_format='PNG'
+          cam.data.type='ORTHO'
+          def render(label,deg,target,scale):
+              a=math.radians(deg);cam.data.ortho_scale=scale
+              cam.location=target+Vector((math.sin(a),-math.cos(a),.025))*2.5
+              cam.rotation_euler=(target-cam.location).to_track_quat('-Z','Y').to_euler()
+              scene.render.filepath=str(out/(label+'-'+str(deg)+'.png'))
+              bpy.ops.render.render(write_still=True)
+          from collections import Counter,defaultdict
+          from mathutils.bvhtree import BVHTree
+          head.data.calc_loop_triangles()
+          tri=np.array([tuple(t.vertices) for t in head.data.loop_triangles],dtype=int)
+          edge_counts=Counter(tuple(sorted(e)) for p in head.data.polygons for e in p.edge_keys)
+          boundary=defaultdict(set)
+          for (i,j),n in edge_counts.items():
+              if n==1:boundary[i].add(j);boundary[j].add(i)
+          components=[]
+          unseen=set(boundary)
+          while unseen:
+              stack=[unseen.pop()];group=[]
+              while stack:
+                  v=stack.pop();group.append(v)
+                  nxt=boundary[v]&unseen;unseen.difference_update(nxt);stack.extend(nxt)
+              components.append(np.array(group,dtype=int))
+          print('HORIZON_ART_BOUNDARY_COMPONENTS', [len(c) for c in components],flush=True)
+          lash=next(o for o in actors if o.name.startswith('HorizonEyelashes'))
+          def smooth(t):
+              t=np.clip(t,0,1);return t*t*(3-2*t)
+          def eye_rims(xyz):
+              result=[]
+              for o in eyes:
+                  p=coords(o);c=(p.min(axis=0)+p.max(axis=0))*.5
+                  rad=(p.max(axis=0)-p.min(axis=0))*.5
+                  choices=[]
+                  for ids in components:
+                      if len(ids)<8:continue
+                      q=xyz[ids]
+                      if abs(q[:,0].mean()-c[0])>.020 or abs(q[:,2].mean()-c[2])>.020:continue
+                      if np.ptp(q[:,0])>.052 or np.ptp(q[:,2])>.040:continue
+                      if q[:,1].mean()>c[1]+.008:continue
+                      choices.append((float(np.linalg.norm((q.mean(axis=0)-c)/np.maximum(rad,.006))),ids))
+                  if not choices:return []
+                  ids=min(choices,key=lambda a:a[0])[1]
+                  if any(np.array_equal(ids,z[0]) for z in result):return []
+                  result.append((ids,c,rad))
+              return result
+          def rim_field(xyz,ids):
+              q=xyz[ids]
+              # Closest sampled points on actual aperture edges, including corners.
+              d=np.full(len(xyz),np.inf)
+              members=set(ids.tolist())
+              for i in ids:
+                  for j in boundary[int(i)]:
+                      if j not in members or j<i:continue
+                      a=xyz[i];b=xyz[j];v=b-a
+                      t=np.clip((xyz-a)@v/max(float(v@v),1e-12),0,1)
+                      d=np.minimum(d,np.linalg.norm(xyz-(a+t[:,None]*v),axis=1))
+              return d
+          def aperture_profile(xyz,ids):
+              # Piecewise linear upper/lower envelope sampled directly from boundary edges.
+              q=xyz[ids];lo=float(q[:,0].min());hi=float(q[:,0].max())
+              xs=np.linspace(lo+1e-7,hi-1e-7,81)
+              low=[];high=[];members=set(ids.tolist())
+              for x in xs:
+                  z=[]
+                  for i in ids:
+                      for j in boundary[int(i)]:
+                          if j not in members or j<i:continue
+                          a,b=xyz[i],xyz[j]
+                          if min(a[0],b[0])<=x<=max(a[0],b[0]) and abs(b[0]-a[0])>1e-9:
+                              z.append(float(a[2]+(b[2]-a[2])*(x-a[0])/(b[0]-a[0])))
+                  if len(z)<2:return None
+                  low.append(min(z));high.append(max(z))
+              return xs,np.array(low),np.array(high)
+          def add_key(o,name,delta):
+              base=np.array([tuple(p.co) for p in o.data.shape_keys.key_blocks[0].data])
+              assert base.shape==delta.shape
+              k=o.shape_key_add(name=name,from_mix=False)
+              k.data.foreach_set('co',(base+delta).astype(np.float32).ravel())
+              k.slider_min=0;k.slider_max=1;k.value=0.
+              return k
+          def validate_delta(xyz,delta,max_mm):
+              assert np.isfinite(delta).all()
+              assert float(np.linalg.norm(delta,axis=1).max())<=max_mm*.001+1e-7
+              assert np.max(np.abs(delta[xyz[:,2]<=xyz[:,2].min()+.014]))<1e-9
+              a=xyz[tri];b=(xyz+delta)[tri]
+              n0=np.cross(a[:,1]-a[:,0],a[:,2]-a[:,0])
+              n1=np.cross(b[:,1]-b[:,0],b[:,2]-b[:,0])
+              length=np.linalg.norm(n0,axis=1);ok=length>1e-9
+              return int(np.count_nonzero((np.sum(n0*n1,axis=1)<=0)&ok))
+          def safe_gain(xyz,d,max_mm):
+              max_move=float(np.linalg.norm(d,axis=1).max())
+              cap=min(1.,max_mm*.001/max(max_move,1e-12))
+              for g in (1.,.85,.70,.55,.4,.25):
+                  v=d*cap*g
+                  if validate_delta(xyz,v,max_mm)==0:return v,cap*g
+              return np.zeros_like(d),0.
+          def blink_delta(xyz,rims):
+              d=np.zeros_like(xyz);rim_masks=[];measure=[]
+              for ids,c,r in rims:
+                  profile=aperture_profile(xyz,ids)
+                  if profile is None:return np.zeros_like(xyz),[],[]
+                  xs,lower,upper=profile
+                  x,y,z=xyz.T
+                  low=np.interp(x,xs,lower);high=np.interp(x,xs,upper)
+                  seam=low+.30*(high-low)
+                  dist=rim_field(xyz,ids)
+                  mask=smooth(1-dist/.014)*smooth((c[1]+.004-y)/.012)
+                  mask*=smooth((x-xs[0]+.003)/.003)*smooth((xs[-1]-x+.003)/.003)
+                  mask[ids]=1.
+                  # Upper lid travels farther than lower. Maintain eye surface clearance
+                  # when the old point is close to the eye's front ellipsoid.
+                  dz=(seam-z)*mask*.90
+                  dz=np.clip(dz,-.008,.008)
+                  xnorm=(x-c[0])/max(r[0],.006)
+                  zold=(z-c[2])/max(r[2],.006);znew=(z+dz-c[2])/max(r[2],.006)
+                  f0=c[1]-r[1]*np.sqrt(np.maximum(0,1-xnorm*xnorm-zold*zold))
+                  f1=c[1]-r[1]*np.sqrt(np.maximum(0,1-xnorm*xnorm-znew*znew))
+                  near=smooth((.005-np.abs(y-f0))/.004)
+                  dy=(f1-f0)*near*mask
+                  d[:,1]+=dy;d[:,2]+=dz
+                  rim_masks.append(np.exp(-(dist/.0024)**2)*smooth((c[1]+.005-y)/.012))
+                  measure.append({'boundary_vertices':len(ids),'aperture_max_mm':float((upper-lower).max()*1000)})
+              d[xyz[:,2]<=xyz[:,2].min()+.014]=0
+              return d,rim_masks,measure
+          def transfer(xyz,delta,accessory):
+              # Interpolate actual face displacements onto lashes via nearest face triangle.
+              tree=BVHTree.FromPolygons([Vector(v) for v in xyz],tri.tolist(),all_triangles=True)
+              d=np.zeros_like(accessory)
+              for i,v in enumerate(accessory):
+                  loc,n,idx,dist=tree.find_nearest(Vector(v))
+                  if idx is None or dist>.009:continue
+                  ids=tri[idx];a,b,c=xyz[ids];p=np.array(loc)
+                  u=b-a;w=c-a
+                  coeff=np.linalg.lstsq(np.stack((u,w),axis=1),p-a,rcond=None)[0]
+                  weight=np.array([1-coeff.sum(),*coeff])
+                  d[i]=weight@delta[ids]
+              return d
+          def local_details(m,xyz,rims,rim_masks):
+              nt=m.node_tree;b=pbr(m)
+              mask=np.maximum.reduce(rim_masks) if rim_masks else np.zeros(len(xyz))
+              ducts=np.zeros(len(xyz))
+              for ids,c,r in rims:
+                  q=xyz[ids];inner=q[np.argmin(np.abs(q[:,0]))]
+                  ducts=np.maximum(ducts,np.exp(-np.sum(((xyz-inner)/np.array([.003,.004,.0023]))**2,axis=1)))
+              for name,values in [('ArtLidRim',mask),('ArtInnerCanthus',ducts)]:
+                  if name in head.data.attributes:head.data.attributes.remove(head.data.attributes[name])
+                  attr=head.data.attributes.new(name,'FLOAT','POINT');attr.data.foreach_set('value',values.astype(np.float32))
+              base=b.inputs['Base Color'].links[0].from_socket
+              for name,tint,amount in [('ArtLidRim',(.90,.83,.82,1),.42),('ArtInnerCanthus',(1.04,.73,.70,1),.40)]:
+                  a=node(nt,'ShaderNodeAttribute');a.attribute_name=name
+                  n=node(nt,'ShaderNodeMixRGB')
+                  connect(nt,mathn(nt,'MULTIPLY',a.outputs['Fac'],amount),n.inputs[0])
+                  connect(nt,base,n.inputs[1]);connect(nt,mul(nt,base,tint,1.),n.inputs[2]);base=n.outputs[0]
+              connect(nt,base,b.inputs['Base Color'])
+              # Restrict anisotropic fine lip lines to the existing lip support mask.
+              if lip:
+                  a=node(nt,'ShaderNodeAttribute');a.attribute_name='ArtLipMask'
+                  co=node(nt,'ShaderNodeTexCoord').outputs['Object']
+                  vm=node(nt,'ShaderNodeVectorMath');vm.operation='MULTIPLY'
+                  connect(nt,co,vm.inputs[0]);vm.inputs[1].default_value=(1.,.4,.16)
+                  f=noise(nt,vm.outputs['Vector'],1800.)
+                  bump=node(nt,'ShaderNodeBump');bump.inputs['Distance'].default_value=.00012
+                  connect(nt,mathn(nt,'MULTIPLY',a.outputs['Fac'],.32),bump.inputs['Strength'])
+                  connect(nt,f,bump.inputs['Height'])
+                  if b.inputs['Normal'].is_linked:connect(nt,b.inputs['Normal'].links[0].from_socket,bump.inputs['Normal'])
+                  connect(nt,bump.outputs['Normal'],b.inputs['Normal'])
+          def smile_delta(xyz):
+              d=np.zeros_like(xyz)
+              if not lip:return d
+              w=support/support.max()
+              center=np.sum(xyz*w[:,None],axis=0)/w.sum()
+              lipids=np.flatnonzero(w>.28)
+              half=max(.014,float(np.percentile(np.abs(xyz[lipids,0]-center[0]),95)))
+              x,y,z=(xyz-center).T
+              influence=np.exp(-((np.abs(x)-half*.82)/.010)**2-(z/.012)**2-(y/.016)**2)
+              influence*=smooth((.025-np.abs(z))/.012)
+              d[:,2]=.0022*influence
+              d[:,0]=.0009*np.tanh(x/.01)*influence
+              d[xyz[:,2]<=xyz[:,2].min()+.014]=0
+              return d
+          reports={}
+          for ident in ('F003','F010','F016','F024'):
+              p=candidates[ident];hair,brow=activate(p)
+              for o in [head]+eyes+[brow]:assign(o,original[o.name])
+              tone(head.data.materials[0],p)
+              # Reproduce the accepted Art 001 material settings before the new details.
+              head.data.materials[0]=skin_art(head.data.materials[0],ident)
+              for eye in eyes:assign(eye,[eye_art(m,i,ident+'-'+eye.name) for i,m in enumerate(original[eye.name])])
+              assign(brow,[brow_art(m,ident) for m in original[brow.name]])
+              xyz=coords(head);lash0=coords(lash)
+              world=np.array([tuple(head.matrix_world@Vector(v)) for v in xyz])
+              lo=world.min(axis=0);hi=world.max(axis=0)
+              target=Vector((lo+hi)*.5)+Vector((0,0,.025))
+              scale=max(.32,float(hi[2]-lo[2])*1.35)
+              for deg in (0,40):render(ident+'-before',deg,target,scale)
+              rims=eye_rims(xyz)
+              raw,masks,metrics=blink_delta(xyz,rims) if len(rims)==2 else (np.zeros_like(xyz),[],[])
+              detail_mat=copy(head.data.materials[0],ident+'_AnatomicalDetails')
+              local_details(detail_mat,xyz,rims,masks)
+              head.data.materials[0]=detail_mat
+              # Modest lid edge relief, independent of the expression.
+              relief=np.zeros_like(xyz)
+              if masks:
+                  normals=np.array([tuple(v.normal) for v in head.evaluated_get(bpy.context.evaluated_depsgraph_get()).data.vertices])
+                  relief=normals*np.maximum.reduce(masks)[:,None]*.00024
+                  relief[xyz[:,2]<=xyz[:,2].min()+.014]=0
+              relief,rg=safe_gain(xyz,relief,.30)
+              dk=add_key(head,'art-detail-'+ident,relief)
+              dl=add_key(lash,'art-detail-'+ident,transfer(xyz,relief,lash0))
+              dk.value=1;dl.value=1;bpy.context.view_layer.update()
+              for deg in (0,40):render(ident+'-after',deg,target,scale)
+              blink,bg=safe_gain(xyz+relief,raw,8.)
+              smile,sg=safe_gain(xyz+relief,smile_delta(xyz),3.)
+              bk=add_key(head,'living-blink-'+ident,blink)
+              bl=add_key(lash,'living-blink-'+ident,transfer(xyz,blink,lash0))
+              sk=add_key(head,'living-smile-'+ident,smile)
+              eye_target=target+Vector((0,0,.035))
+              bk.value=.5;bl.value=.5;bpy.context.view_layer.update()
+              render(ident+'-blink-half',0,eye_target,scale*.66)
+              bk.value=1;bl.value=1;bpy.context.view_layer.update()
+              render(ident+'-blink-max',0,eye_target,scale*.66)
+              bk.value=0;bl.value=0;sk.value=1;bpy.context.view_layer.update()
+              render(ident+'-smile',0,target,scale)
+              sk.value=0;bpy.context.view_layer.update()
+              assert np.max(np.abs(coords(head)-(xyz+relief)))<3e-6,ident
+              reports[ident]={'eye_boundary_loops':len(rims),'aperture':metrics,
+                  'blink_gain':bg,'blink_max_mm':float(np.linalg.norm(blink,axis=1).max()*1000),
+                  'smile_gain':sg,'smile_max_mm':float(np.linalg.norm(smile,axis=1).max()*1000),
+                  'lid_relief_mm':float(np.linalg.norm(relief,axis=1).max()*1000),
+                  'neck_drift_mm':0.,'blink_is_full_closure_verified':False,'renders':7}
+              print('HORIZON_ART_ANATOMY',ident,json.dumps(reports[ident]),flush=True)
+          (out/'art-audit.json').write_text(json.dumps({'candidates':reports,
+           'scope':'Localized lid and lip detail with identity-specific experimental blink/smile shape keys. Full closure, eyelid-eye clearance, teeth, expression combinations, material baking and Godot export are not yet verified. Zero blink gain indicates missing or rejected aperture geometry, not a successful blink.'},indent=2))
+          bpy.ops.file.pack_all()
+          bpy.ops.wm.save_as_mainfile(filepath=str(out/'horizon-character-art-002.blend'))
+          PY
+          python3 -m py_compile /tmp/art.py
+          blender --background "$(find /tmp/fusion -name 'horizon-identity-fusion-001.blend' -print -quit)" --python-exit-code 1 --python /tmp/art.py
+          test "$(find review/character-art-002 -name '*.png' | wc -l)" -eq 28
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: horizon-character-art-002-review
+          path: review/character-art-002/
+          if-no-files-found: warn
+          retention-days: 7
