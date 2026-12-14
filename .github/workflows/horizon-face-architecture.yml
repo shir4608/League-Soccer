@@ -1,0 +1,287 @@
+name: Horizon Face Architecture Studio 001 - Eight Structural Heads
+on:
+  push:
+    branches: [horizon-blender-lab]
+    paths: ['.github/workflows/horizon-face-architecture.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  mpfb:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 100
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install official Blender 4.2 LTS
+        run: |
+          mkdir -p review
+          archive=blender-4.2.3-linux-x64.tar.xz
+          downloaded=0
+          for base in https://mirror.blender.org/release/Blender4.2 https://download.blender.org/release/Blender4.2 https://ftp.blender.org/release/Blender4.2 https://mirror.nju.edu.cn/blender/blender-release/Blender4.2; do
+            echo "Trying Blender source: $base"
+            rm -f /tmp/blender.tar.xz
+            if curl -fL --retry 1 --connect-timeout 20 --max-time 240 "$base/$archive" -o /tmp/blender.tar.xz && test "$(stat -c%s /tmp/blender.tar.xz)" = 351870156 && xz -t /tmp/blender.tar.xz; then
+              downloaded=1
+              break
+            fi
+          done
+          test "$downloaded" = 1 || { echo "::error::All Blender download sources failed"; exit 1; }
+          tar -xf /tmp/blender.tar.xz -C /tmp
+          echo "/tmp/blender-4.2.3-linux-x64" >> "$GITHUB_PATH"
+      - name: Install MPFB from Blender Extensions
+        run: |
+          blender --version
+          blender --background --online-mode --command extension sync
+          blender --background --online-mode --command extension install --enable mpfb
+      - name: Download official MakeHuman CC0 system assets
+        run: |
+          mkdir -p /tmp/mh-system
+          curl -fL --retry 2 --connect-timeout 20 --max-time 240 https://files.makehumancommunity.org/asset_packs/makehuman_system_assets/makehuman_system_assets_cc0.zip -o /tmp/mh-system.zip
+          unzip -q /tmp/mh-system.zip -d /tmp/mh-system
+      - name: Assemble and run the combined studio
+        run: |
+          python3 - <<'COMPOSE'
+          from pathlib import Path
+          import textwrap
+          path=Path('.github/workflows/horizon-face-generator.yml')
+          source=path.read_text().split("cat > /tmp/mpfb_test.py <<'PY'\n",1)[1].split('\n          PY\n',1)[0]
+          base=textwrap.dedent(source).split('# Face Generator 002:',1)[0]
+          assert 'def scalp(d):' in base
+          Path('/tmp/mpfb_test.py').write_text(base+'\n')
+          COMPOSE
+          cat >> /tmp/mpfb_test.py <<'IDENTITY'
+          # Eight deliberately sculpted structural identities, not random slider combinations.
+          import textwrap
+          import numpy as np
+          def lab(name):
+              s=(Path.cwd()/'.github/workflows'/(name+'.yml')).read_text()
+              return textwrap.dedent(s.split("cat > /tmp/mpfb_test.py <<'PY'\n",1)[1].split('\n          PY\n',1)[0])
+          def section(name,start,end):
+              s=lab(name);a=s.index(start);b=s.index(end,a+len(start))
+              exec(compile(s[a:b],name+':'+start,'exec'),globals())
+          F='horizon-face-generator'
+          section(F,'# Face Generator 002:','candidate_ranges=')
+          section(F,'# Skin blend is independent','rng=random.Random(512039)')
+          section(F,'def predict(recipe):','pool=[]')
+          study_dir=out/'face-architecture-001';study_dir.mkdir(exist_ok=True)
+          blend.inputs[0].default_value=.30
+          tint.inputs[2].default_value=(.88,.84,.82,1)
+          apply_recipe(star)
+          def coords(obj):
+              bpy.context.view_layer.update()
+              dg=bpy.context.evaluated_depsgraph_get()
+              result=np.array([tuple(v.co) for v in obj.evaluated_get(dg).data.vertices],dtype=np.float64)
+              assert len(result)==len(obj.data.vertices),(obj.name,len(result),len(obj.data.vertices))
+              return result
+          baseline={obj.name:coords(obj) for obj in objects}
+          head0=baseline[head.name].copy()
+          assert np.max(np.linalg.norm(head0-star_xyz,axis=1))<2e-6
+          def smooth(t):
+              t=np.clip(t,0,1);return t*t*(3-2*t)
+          # Anatomical registration from native morph support (same landmarks used in Nose/Mouth).
+          def landmark(names):
+              v=np.zeros(len(head0))
+              for ident in names:
+                  c=control_map[ident]
+                  for side in ('negative','positive'):
+                      name=c.get(side)
+                      if name:v=np.maximum(v,np.linalg.norm(deltas[name],axis=1))
+              assert v.max()>1e-5,names
+              weight=np.maximum(0,v-v.max()*.25)**2
+              return np.sum(head0*weight[:,None],axis=0)/weight.sum()
+          mouth=landmark(['mouth-scale-horiz','mouth-upperlip-volume','mouth-lowerlip-volume'])
+          nose=landmark(['nose-point-width','nose-tip-elevation'])
+          eye_centers=np.array([(baseline[o.name].min(axis=0)+baseline[o.name].max(axis=0))*.5 for o in eyes])
+          eye_z=float(eye_centers[:,2].mean())
+          top=float(head0[:,2].max());neck_top=z0+.014
+          chin_z=float(np.clip(mouth[2]-.025,neck_top+.012,mouth[2]-.012))
+          forehead_z=min(top-.009,eye_z+.032)
+          levels=np.array([neck_top,chin_z,float(mouth[2]),float(nose[2]),eye_z,forehead_z,top])
+          assert np.all(np.diff(levels)>.005),levels.tolist()
+          mid_y=float(head0[:,1].mean())
+          eye_x=float(np.mean(np.abs(eye_centers[:,0])))
+          assert .015<eye_x<.06,eye_x
+          print('HORIZON_ARCHITECTURE_LANDMARKS',json.dumps({'levels_m':levels.tolist(),'eye_spacing_mm':float(abs(eye_centers[0,0]-eye_centers[1,0])*1000),'mouth_m':mouth.tolist(),'nose_m':nose.tolist()}),flush=True)
+          # Each spec describes a coherent face structure, independent from complexion or heritage.
+          # Arrays ordered neck, chin/jaw, mouth, nose/midface, eyes, forehead, crown.
+          # dz and depth are millimeters; width values are fractional changes.
+          specs={
+           '01-angular':{
+             'width':[0,.10,-.03,.09,.04,-.07,-.045],
+             'dz':[0,-3,-2,1,2,1,0],
+             'depth':[0,3,1,3,-1,1,0],
+             'eye_spacing':.0028,'cheek_relief':.0038,'temple':-.002,
+             'native':{'chin-width':.37,'chin-bones':.52,'cheek-bones':.68,'cheek-volume':-.37,'mandible-angle':.48,'orbital-ridge':.22}},
+           '02-soft':{
+             'width':[0,-.07,.07,.045,.01,.055,.045],
+             'dz':[0,4,3,0,-3,0,1],
+             'depth':[0,-2,2,-1,1,0,0],
+             'eye_spacing':-.0013,'cheek_relief':-.0018,'temple':.002,
+             'native':{'chin-width':-.25,'chin-bones':-.22,'cheek-volume':.58,'cheek-inner':.37,'cheek-bones':-.13,'mandible-angle':-.20}},
+           '03-long':{
+             'width':[0,-.12,-.085,-.11,-.085,-.10,-.055],
+             'dz':[0,-5,-5,-2,3,6,7],
+             'depth':[0,2,-1,3,-1,2,0],
+             'eye_spacing':-.0034,'cheek_relief':.0010,'temple':-.0018,
+             'native':{'chin-width':-.36,'chin-height':.37,'chin-jaw-drop':.27,'cheek-volume':-.21,'forehead-projection':.18}},
+           '04-compact':{
+             'width':[0,.075,.09,.07,.07,.08,.025],
+             'dz':[0,5,5,2,-3,-5,-5],
+             'depth':[0,-1,2,-2,1,-1,0],
+             'eye_spacing':.0036,'cheek_relief':-.0012,'temple':.0013,
+             'native':{'chin-height':-.46,'chin-width':.17,'chin-jaw-drop':-.28,'cheek-volume':.32,'forehead-temple':.18}},
+           '05-square':{
+             'width':[0,.18,.12,.035,.025,.035,.02],
+             'dz':[0,-2,-1,0,1,1,0],
+             'depth':[0,4,2,0,-1,0,0],
+             'eye_spacing':.0005,'cheek_relief':.0014,'temple':.0007,
+             'native':{'chin-width':.62,'chin-bones':.64,'mandible-angle':.58,'chin-prognathism':.26,'cheek-volume':-.20}},
+           '06-diamond':{
+             'width':[0,-.13,-.045,.15,.07,-.09,-.05],
+             'dz':[0,-3,-1,1,2,0,-1],
+             'depth':[0,0,-1,4,-2,0,0],
+             'eye_spacing':.0018,'cheek_relief':.0046,'temple':-.0028,
+             'native':{'chin-width':-.45,'chin-bones':-.20,'cheek-bones':.78,'cheek-volume':-.28,'cheek-inner':-.25,'forehead-temple':-.28}},
+           '07-broad':{
+             'width':[0,.075,.10,.17,.12,.10,.075],
+             'dz':[0,1,1,-1,-1,1,2],
+             'depth':[0,1,3,2,0,1,0],
+             'eye_spacing':.0040,'cheek_relief':.0020,'temple':.0022,
+             'native':{'chin-width':.29,'cheek-bones':.38,'cheek-volume':.44,'cheek-inner':.31,'forehead-temple':.30}},
+           '08-delicate':{
+             'width':[0,-.12,-.10,-.08,-.04,-.025,.005],
+             'dz':[0,3,1,-2,1,3,3],
+             'depth':[0,-2,-2,-3,1,1,0],
+             'eye_spacing':-.0022,'cheek_relief':-.0010,'temple':-.0007,
+             'native':{'chin-width':-.38,'chin-bones':-.27,'chin-prognathism':-.20,'cheek-bones':.08,'cheek-volume':.14,'orbital-ridge':-.35}}
+          }
+          def profile(z,values):
+              # C1 transition between the measured facial landmarks, not independent hard cuts.
+              values=np.asarray(values,dtype=np.float64)
+              result=np.full(z.shape,values[0])
+              for i in range(len(levels)-1):
+                  result+=(values[i+1]-values[i])*smooth((z-levels[i])/(levels[i+1]-levels[i]))
+              return result
+          def warp(points,spec):
+              p=points.copy();x,y,z=points.T
+              # The head/neck connector is exactly fixed, with a smooth upper-neck transition.
+              lock=smooth((z-neck_top)/.038)
+              front=smooth((mid_y+.019-y)/.052)
+              # Wider or narrower at each vertical landmark; rear cranium receives less deformation.
+              width=profile(z,spec['width'])*(.43+.57*front)
+              p[:,0]+=x*width*lock
+              # Additional orbital spacing is smoothly distributed around each eye and temple.
+              orbit=np.exp(-((z-eye_z)/.019)**2-((np.abs(x)-eye_x)/.023)**2)
+              p[:,0]+=np.tanh(x/.013)*spec['eye_spacing']*orbit*front*lock
+              p[:,2]+=profile(z,np.asarray(spec['dz'])*.001)*lock
+              # Anterior depth along profile, plus malar and temporal relief away from the midline.
+              p[:,1]-=profile(z,np.asarray(spec['depth'])*.001)*front*lock
+              cheek=np.exp(-((z-(nose[2]+eye_z)*.5)/.020)**2-((np.abs(x)-.038)/.024)**2)
+              temple=np.exp(-((z-(eye_z+.027))/.023)**2-((np.abs(x)-.049)/.020)**2)
+              p[:,1]-=(spec['cheek_relief']*cheek+spec['temple']*temple)*front*lock
+              return p
+          def native_recipe(spec):
+              r=dict(star)
+              for ident,value in spec['native'].items():
+                  c=control_map[ident]
+                  val=max(c['min'],min(c['max'],value))
+                  if val==0 and not c['negative']:val=1e-6
+                  r[ident]=val
+              return r
+          def eye_shape_ratios(obj,xyz):
+              base=baseline[obj.name]
+              a=np.ptp(base,axis=0);b=np.ptp(xyz,axis=0)
+              return (b/np.maximum(a,1e-8)).tolist()
+          # Face continuity and orientation are checked in addition to existing neck/scalp and area limits.
+          base_tri=head0[tri]
+          norm0=np.cross(base_tri[:,1]-base_tri[:,0],base_tri[:,2]-base_tri[:,0])
+          def check(xyz):
+              metric=geometry_score(xyz)
+              if not metric:return None
+              pts=xyz[tri];n=np.cross(pts[:,1]-pts[:,0],pts[:,2]-pts[:,0])
+              flipped=int(np.count_nonzero((np.sum(n*norm0,axis=1)<0)&area_ok))
+              if flipped>3:return None
+              metric['flipped_triangles']=flipped
+              return metric
+          def install(obj,label,d):
+              b=np.array([tuple(p.co) for p in obj.data.shape_keys.key_blocks[0].data])
+              assert b.shape==d.shape
+              k=obj.shape_key_add(name='architecture-'+label,from_mix=False)
+              k.data.foreach_set('co',(b+d).astype(np.float32).ravel())
+              k.slider_min=0;k.slider_max=1;k.value=0
+          def activate(label=None):
+              apply_recipe(star)
+              if label:
+                  for obj in objects:
+                      obj.data.shape_keys.key_blocks['architecture-'+label].value=1
+              bpy.context.view_layer.update()
+          # For a visible structural comparison all characters retain the same hair, skin and brows.
+          for stem,obj in hair_library.items():
+              obj.hide_render=stem!='short02';obj.hide_set(stem!='short02')
+          scene.render.resolution_x=640;scene.render.resolution_y=640
+          scene.cycles.samples=24;scene.cycles.use_denoising=True
+          cam.data.ortho_scale=height*.205
+          activate()
+          for deg in (0,40,90):render_angle('00-star',deg)
+          reports={};result_xyz={};all_deltas={}
+          for label,spec in specs.items():
+              recipe=native_recipe(spec)
+              apply_recipe(recipe)
+              # Shared spatial mapping for all visible objects; keep native relative morphs.
+              desired={obj.name:warp(coords(obj),spec) for obj in objects}
+              desired[head.name][locked]=head0[locked]
+              d={obj.name:desired[obj.name]-baseline[obj.name] for obj in objects}
+              valid=None
+              for gain in (1.,.90,.80,.70,.60,.50,.40,.30):
+                  xyz=head0+gain*d[head.name]
+                  metric=check(xyz)
+                  if not metric:continue
+                  er=[eye_shape_ratios(o,baseline[o.name]+gain*d[o.name]) for o in eyes]
+                  if min(min(r) for r in er)<.74 or max(max(r) for r in er)>1.30:continue
+                  valid=(gain,metric,er);break
+              assert valid is not None,('Invalid architecture',label)
+              gain,metric,er=valid
+              activate()
+              for obj in objects:install(obj,label,gain*d[obj.name])
+              activate(label)
+              xyz=coords(head)
+              assert np.max(np.linalg.norm(xyz-(head0+gain*d[head.name]),axis=1))<3e-6,label
+              metric=check(xyz);assert metric is not None,label
+              result_xyz[label]=xyz.copy()
+              # Report structural dimensions using mapped landmarks and actual eye geometry.
+              new_eye=np.array([(coords(o).min(axis=0)+coords(o).max(axis=0))*.5 for o in eyes])
+              lm=np.array([[0,mouth[1],z] for z in levels])
+              moved=lm+gain*(warp(lm,spec)-lm)
+              report={'strength':gain,'metrics':metric,'eye_axis_ratios':er,
+                  'eye_spacing_mm':float(abs(new_eye[0,0]-new_eye[1,0])*1000),
+                  'vertical_warp_landmarks_mm':((moved[:,2]-lm[:,2])*1000).tolist(),
+                  'parameters':spec,'native_recipe':recipe}
+              reports[label]=report
+              for deg in (0,40,90):render_angle(label,deg)
+              print('HORIZON_ARCHITECTURE_VARIANT',label,json.dumps(report),flush=True)
+          # Pairwise geometric diversity is a diagnostic, not a proxy for artistic identity.
+          pairs={}
+          labels=list(specs)
+          for i,a in enumerate(labels):
+              for b in labels[i+1:]:
+                  diff=result_xyz[a][face_ids]-result_xyz[b][face_ids]
+                  pairs[a+' / '+b]=float(np.sqrt(np.mean(np.sum(diff*diff,axis=1)))*1000)
+          audit={'variants':reports,'pairwise_face_rms_mm':pairs,'min_pairwise_mm':min(pairs.values()),
+                 'max_pairwise_mm':max(pairs.values()),'mean_pairwise_mm':float(np.mean(list(pairs.values()))),
+                 'neck_vertices':len(locked),'topology_preserved':True,
+                 'scope':'Blender-only coordinated head architecture experiment. Eye spheres may deform slightly under shared warp; eyelid contact, teeth, animation, custom grooms and Godot integration require separate testing. New architecture keys are additive to STAR, not eight independently validated production heads.'}
+          (study_dir/'architecture-audit.json').write_text(json.dumps(audit,indent=2))
+          print('HORIZON_FACE_ARCHITECTURE_001',json.dumps({k:v for k,v in audit.items() if k not in ('variants','pairwise_face_rms_mm')}),flush=True)
+          activate('01-angular')
+          bpy.ops.file.pack_all()
+          bpy.ops.wm.save_as_mainfile(filepath=str(study_dir/'horizon-face-architecture-001.blend'))
+          IDENTITY
+          python3 -m py_compile /tmp/mpfb_test.py
+          blender --background --python-exit-code 1 --python /tmp/mpfb_test.py
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: horizon-face-architecture-001-review
+          path: review/face-architecture-001/
+          if-no-files-found: warn
+          retention-days: 7
