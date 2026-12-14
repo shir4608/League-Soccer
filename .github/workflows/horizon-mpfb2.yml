@@ -821,8 +821,10 @@ jobs:
               atlas[:512,tile*256:(tile+1)*256]=np.concatenate([np.clip(color,0,1),alpha[...,None]],axis=2)
           image=bpy.data.images.new('HorizonCrop002Atlas',width=W,height=H,alpha=True)
           image.pixels.foreach_set(atlas.astype(np.float32).ravel())
-          image.filepath_raw=str(study_dir/'hair-dna-003-atlas.png');image.file_format='PNG';image.save()
-          image=bpy.data.images.load(str(study_dir/'crop-002-atlas.png'),check_existing=False)
+          atlas_path=study_dir/'hair-dna-003-atlas.png'
+          image.filepath_raw=str(atlas_path);image.file_format='PNG';image.save()
+          assert atlas_path.is_file() and atlas_path.stat().st_size>0, str(atlas_path)
+          image=bpy.data.images.load(str(atlas_path),check_existing=False)
           image.pack()
           mat=bpy.data.materials.new('HorizonCrop002Hair');mat.use_nodes=True
           nt=mat.node_tree;b=principal(mat)
