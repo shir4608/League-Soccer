@@ -125,20 +125,42 @@ jobs:
               set_macro(weights,.38)
               full=array_coords(human)
               assert full.shape==donor0.shape
-              dd=full-donor0
+              # Register the same head vertices into the original head coordinate frame.
+              # Age and body macros move the entire head by centimeters. Remove that
+              # translation and isotropic size change, not the local facial proportions.
+              idx_head=np.array(ids,dtype=int)
+              ref_head=donor0[idx_head];raw_head=full[idx_head]
+              ref_center=ref_head.mean(axis=0);raw_center=raw_head.mean(axis=0)
+              aa=raw_head-raw_center;bb=ref_head-ref_center
+              denom=float(np.sum(aa*aa))
+              assert denom>1e-8
+              scale=float(np.sum(aa*bb)/denom)
+              assert .4<scale<2.5,(label,'invalid alignment scale',scale)
+              def align(points):
+                  return (points-raw_center)*scale+ref_center
+              aligned=align(full)
+              raw_hd=raw_head-ref_head
+              local_hd=aligned[idx_head]-ref_head
+              max_local=float(np.linalg.norm(local_hd,axis=1).max())
+              assert max_local>.001,(label,'aligned macro delta too small')
+              # Cap unusually large local changes while preserving their direction.
+              gain=min(1.,.024/max_local)
+              hd=local_hd*gain
               name='heritage-basis-'+label
-              hd=dd[np.array(ids,dtype=int)]
-              assert np.max(np.linalg.norm(hd,axis=1))>.001,(label,'macro delta too small')
               put_key(head,name,hd)
               for obj,vid in zip(eyes,eye_vids):
-                  c0,r0=center_radius(donor0[vid]);c1,r1=center_radius(full[vid])
+                  c0,r0=center_radius(donor0[vid]);c1,r1=center_radius(aligned[vid])
                   bas=np.array([tuple(v.co) for v in obj.data.shape_keys.key_blocks[0].data])
                   assert r0>.005 and r1>.005,(label,r0,r1)
-                  put_key(obj,name,c1+(bas-c0)*(r1/r0)-bas)
+                  put_key(obj,name,(c1+(bas-c0)*(r1/r0)-bas)*gain)
               fitted_now=refit_sources()
-              for (_,dst,_),a,b in zip(fitted,fit0,fitted_now):put_key(dst,name,b-a)
+              for (_,dst,_),a,b in zip(fitted,fit0,fitted_now):put_key(dst,name,(align(b)-a)*gain)
               macro_names.append(name)
               macro_audit[label]={'source_property':macro_props[idx],'weights':weights,'age_slider':.38,
+                'actual_properties':{k:float(P.get_value(k,entity_reference=human)) for k in macro_props},
+                'raw_head_rms_mm':float(np.sqrt(np.mean(np.sum(raw_hd**2,axis=1)))*1000),
+                'removed_center_shift_mm':float(np.linalg.norm(raw_center-ref_center)*1000),
+                'alignment_scale':scale,'local_gain':gain,
                 'head_rms_mm':float(np.sqrt(np.mean(np.sum(hd**2,axis=1)))*1000),
                 'head_max_mm':float(np.max(np.linalg.norm(hd,axis=1))*1000)}
               print('HORIZON_HERITAGE_MACRO',label,json.dumps(macro_audit[label]),flush=True)
@@ -232,6 +254,16 @@ jobs:
            (.30,.10,.60),(.10,.60,.30),(.33,.33,.34)]
           def macro_shift(weights):
               return sum((deltas[n]*w for n,w in zip(macro_names,weights)),np.zeros_like(star_xyz))
+          # Verify the three masked source anchors differ geometrically after registration.
+          macro_distances={}
+          for ai in range(3):
+              for bi in range(ai+1,3):
+                  diff=(deltas[macro_names[ai]]-deltas[macro_names[bi]])[face_ids]
+                  macro_distances[macro_names[ai]+' / '+macro_names[bi]]=float(np.sqrt(np.mean(np.sum(diff*diff,axis=1)))*1000)
+          print('HORIZON_HERITAGE_ANCHOR_DISTANCES_MM',json.dumps(macro_distances),flush=True)
+          assert max(macro_distances.values())>.5, 'Macro anchors do not differ after registration'
+          rejection_counts={g:0 for g in range(9)}
+          accepted_counts={g:0 for g in range(9)}
           for i in range(540):
               group=i%9
               w=np.array(heritage_mixes[group])+np.array([rng.uniform(-.045,.045) for _ in range(3)])
@@ -246,20 +278,30 @@ jobs:
                   v=max(c['min'],min(c['max'],max(-.85,min(.85,v))))
                   if v==0 and not c['negative']:v=1e-6
                   recipe[ident]=v
-              ek=list(eye_specs)[i%6];nk=list(nose_specs)[(i//6+i)%6];mk=list(mouth_specs)[(i//13+i)%6]
+              ek=rng.choice(list(eye_specs));nk=rng.choice(list(nose_specs));mk=rng.choice(list(mouth_specs))
               bk=rng.choice(list(eye_specs))
               es=min(1,eye_strength[ek]*rng.uniform(.84,1.04))
               ns=min(1,nose_strength[nk]*rng.uniform(.84,1.04))
               ms=min(1,mouth_strength[mk]*rng.uniform(.84,1.04))
-              xyz=predict(recipe)+macro_shift(heritage)+eye_deltas[ek][0]*es+nose_deltas[nk]*ns+mouth_deltas[mk]*ms
-              metric=geometry_score(xyz)
-              if not metric or metric['face_rms_m']<.0014:
-                  rejected+=1;continue
+              local_xyz=predict(recipe)+eye_deltas[ek][0]*es+nose_deltas[nk]*ns+mouth_deltas[mk]*ms
+              # Preserve the existing safety checks. If a combination is too strong,
+              # reduce only its macro amplitude, never change its blend proportions.
+              metric=None
+              for amplitude in (.78,.65,.52,.39,.26):
+                  heritage=(w*amplitude).tolist()
+                  xyz=local_xyz+macro_shift(heritage)
+                  metric=geometry_score(xyz)
+                  if metric and metric['face_rms_m']>=.0014:break
+                  metric=None
+              if not metric:
+                  rejected+=1;rejection_counts[group]+=1;continue
+              accepted_counts[group]+=1
               diff=xyz-star_xyz
               descriptor=np.concatenate([diff[face_ids].ravel()/np.sqrt(len(face_ids))]+[diff[m].ravel()/np.sqrt(m.sum()) for m in regions])
               pool.append({'heritage_group':group,'macro_weights':heritage,'family':family,'recipe':recipe,'eye':ek,'nose':nk,'mouth':mk,'brow':bk,
                 'strengths':[es,ns,ms],'descriptor':descriptor,'metric':metric})
-          assert len(pool)>=27,('insufficient combined identities',len(pool),rejected)
+          print('HORIZON_HERITAGE_POOL',json.dumps({'accepted_by_group':accepted_counts,'rejected_by_group':rejection_counts}),flush=True)
+          assert len(pool)>=27 and min(accepted_counts.values())>=3,('insufficient combined identities',len(pool),rejected,accepted_counts)
           features=np.stack([p['descriptor'] for p in pool])
           chosen=[];counts={k:0 for k in eye_specs};group_counts={g:0 for g in range(9)}
           distance=np.linalg.norm(features,axis=1)
@@ -327,6 +369,7 @@ jobs:
           brow_objects[-1].hide_render=False;brow_objects[-1].hide_set(False)
           audit={'tested':540,'valid_pool':len(pool),'rejected':rejected,'rendered':len(accepted),
            'macro_sources':macro_audit,'macro_mixes':heritage_mixes,'mix_counts':group_counts,
+           'anchor_distances_mm':macro_distances,'accepted_by_group':accepted_counts,'rejected_by_group':rejection_counts,
            'eye_counts':counts,'hair_library':groom_audit,'neck_vertices':len(locked),
            'max_neck_drift_m':max(p['metrics']['neck_drift_m'] for p in accepted),
            'candidates':accepted,'scope':'Nine synthetic blends of three MPFB source morph anchors, not ethnicity classification or biological ancestry. Age slider is not an age validator. Independent skin and hair; local morphs and contact require visual review. Godot integration untested.'}
