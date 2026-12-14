@@ -69,9 +69,18 @@ jobs:
           # These are software morph basis labels, not a taxonomy of human ethnicity.
           # Keep the original donor topology and use only head displacements.
           def array_coords(obj):
+              # Evaluate the relative shape keys on original topology, before helper masks.
+              # Original donor IDs (including eye helpers) cannot index a post-mask mesh.
               bpy.context.view_layer.update()
-              dg=bpy.context.evaluated_depsgraph_get()
-              return np.array([tuple(v.co) for v in obj.evaluated_get(dg).data.vertices],dtype=np.float64)
+              blocks=obj.data.shape_keys.key_blocks
+              xyz=np.array([tuple(v.co) for v in blocks[0].data],dtype=np.float64)
+              for key in list(blocks)[1:]:
+                  if key.mute or abs(key.value)<1e-8:continue
+                  cur=np.array([tuple(v.co) for v in key.data],dtype=np.float64)
+                  ref=np.array([tuple(v.co) for v in key.relative_key.data],dtype=np.float64)
+                  xyz+=(cur-ref)*key.value
+              assert len(xyz)==len(obj.data.vertices)
+              return xyz
           def put_key(obj,name,delta):
               bas=np.array([tuple(v.co) for v in obj.data.shape_keys.key_blocks[0].data],dtype=np.float64)
               assert bas.shape==delta.shape,(obj.name,bas.shape,delta.shape)
@@ -97,11 +106,14 @@ jobs:
               return [np.array([tuple(v) for v in snapshot(src)],dtype=np.float64) for src,_,_ in fitted]
           set_macro([original_props[k] for k in macro_props],original_props['age'])
           donor0=array_coords(human)
+          assert len(donor0)==len(base) and max(ids)<len(donor0)
+          print('HORIZON_HERITAGE_SOURCE_TOPOLOGY',len(donor0),flush=True)
           fit0=refit_sources()
           eye_vids=[]
           for side in ('l','r'):
               vg=human.vertex_groups.get('helper-'+side+'-eye')
               eye_vids.append([v.index for v in human.data.vertices if any(g.group==vg.index and g.weight>0 for g in v.groups)])
+          assert all(len(v)>20 and max(v)<len(donor0) for v in eye_vids), 'Invalid donor eye helper mapping'
           def center_radius(points):
               lo=points.min(axis=0);hi=points.max(axis=0)
               return (lo+hi)*.5,float(np.linalg.norm(hi-lo)/(2*np.sqrt(3)))
