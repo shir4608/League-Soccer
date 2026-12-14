@@ -1,4 +1,4 @@
-name: Horizon Hair DNA 004 - Tied Braids and Long Flow
+name: Horizon Hair DNA 004.1 - Scalp and Flow Polish
 on:
   push:
     branches: [horizon-blender-lab]
@@ -794,7 +794,8 @@ jobs:
           fade=fade*fade*(3-2*fade)
           grain=random_np.random(u.shape)
           fiber=.5+.5*np.cos(2*math.pi*(u*290+.9*np.sin(v*8+phi)+.4*np.sin(v*27+phi*4)))
-          tone=(.78+.25*fiber+.12*grain)*(1+.17*v)
+          micro=.5+.5*np.sin(2*math.pi*(u*391+v*117+.24*np.sin(u*89)))
+          tone=(.66+.29*fiber+.18*grain+.13*micro)*(1+.17*v)
           basecolor=np.array([.065,.036,.019])
           atlas[512:,:,:3]=tone[...,None]*basecolor
           # Fine coverage noise at the edge, but continuous dense coverage across crown.
@@ -821,7 +822,7 @@ jobs:
               atlas[:512,tile*256:(tile+1)*256]=np.concatenate([np.clip(color,0,1),alpha[...,None]],axis=2)
           image=bpy.data.images.new('HorizonCrop002Atlas',width=W,height=H,alpha=True)
           image.pixels.foreach_set(atlas.astype(np.float32).ravel())
-          atlas_path=study_dir/'hair-dna-003-atlas.png'
+          atlas_path=study_dir/'hair-dna-004-1-atlas.png'
           image.filepath_raw=str(atlas_path);image.file_format='PNG';image.save()
           assert atlas_path.is_file() and atlas_path.stat().st_size>0, str(atlas_path)
           image=bpy.data.images.load(str(atlas_path),check_existing=False)
@@ -840,8 +841,8 @@ jobs:
           # The original face and all morphs are retained. Free lengths inherit the last
           # scalp anchor rather than being projected back onto the face or neck.
           specs={
-           '03-tied-braids':{'seed':403,'style':'braids','rows':9,'bundle_radius':.0033,'tail_length':.044},
-           '04-long-flow':{'seed':404,'style':'flow','length':.105,'waves':.009,'sweep':.64}
+           '03-tied-braids':{'seed':403,'style':'braids','rows':11,'bundle_radius':.0042,'tail_length':.058},
+           '04-long-flow':{'seed':404,'style':'flow','length':.116,'waves':.013,'sweep':.72}
           }
           def hairline(phi):
               ang=math.atan2(math.sin(phi),math.cos(phi))
@@ -920,16 +921,16 @@ jobs:
                       if j:
                           a=start+(j-1)*3
                           faces.extend([(a,a+1,a+4,a+3),(a+1,a+2,a+5,a+4)])
-              def foundation():
+              def foundation(braid=False):
                   rings=24;around=80
                   p,n,tri,w=scalp(Vector((0,0,1)))
-                  pole=vertex(p+n*.003,(tri,w),(.5,.503))
+                  pole=vertex(p+n*(.0009 if braid else .007),(tri,w),(.5,.503))
                   for r in range(1,rings+1):
                       frac=r/rings
                       for k in range(around+1):
                           phi=2*math.pi*k/around;theta=hairline(phi)*frac
                           p,n,tri,w=scalp(ray_direction(phi,theta))
-                          h=.0008+.005*max(0,1-(theta/1.3)**2)
+                          h=(.00065+.00065*max(0,1-(theta/1.3)**2)) if braid else (.0012+.009*max(0,1-(theta/1.5)**2))
                           vertex(p+n*h,(tri,w),(k/around*.998+.001,.503+frac*.493))
                   for k in range(around):faces.append((pole,1+k,2+k))
                   for r in range(rings-1):
@@ -937,17 +938,18 @@ jobs:
                           a=1+r*(around+1)+k;c=a+around+1
                           faces.append((a,c,c+1,a+1))
               if spec['style']=='braids':
-                  # Nine visible scalp rows. Each consists of three interlaced strands;
-                  # leave scalp visible between roots rather than using an opaque helmet.
+                  # Thin textured under-hair prevents the bald scalp look.
+                  foundation(braid=True)
+                  # Eleven denser interlaced rows, with wider root fans and narrow partings.
                   tie_d=Vector((0,.67,.74)).normalized()
                   tie_p,tie_n,tie_tri,tie_w=sample_surface(tie_d)
-                  tie=tie_p+tie_n*.018+Vector((0,.006,.009))
+                  tie=tie_p+tie_n*.022+Vector((0,.008,.013))
                   row_count=spec['rows']
                   for row in range(row_count):
-                      x=-.79+1.58*row/(row_count-1)
-                      start_angle=-1.04+.28*abs(x)
+                      x=-.87+1.74*row/(row_count-1)
+                      start_angle=-1.06+.29*abs(x)
                       end_angle=.73
-                      path=[];mapping=[]
+                      path=[];mapping=[];root_path=[];root_normals=[]
                       # Cornrows follow the actual scalp from forehead towards high back.
                       for j in range(65):
                           t=j/64
@@ -956,11 +958,17 @@ jobs:
                           rr=math.sqrt(max(.01,1-xx*xx))
                           d=Vector((xx,rr*math.sin(ang),rr*math.cos(ang)))
                           p,n,tri,w=sample_surface(d)
-                          h=.0033+.0008*math.sin(math.pi*t)+.004*t**4
+                          h=.00425+.00065*math.sin(math.pi*t)+.006*t**4
                           path.append(p+n*h);mapping.append((tri,w))
+                          root_path.append(p+n*.00165);root_normals.append(n)
+                      # Broad, scalp-hugging root fans visually connect the braid to hair below.
+                      # Subsample the root path; this layer remains close to the scalp.
+                      ridx=list(range(0,65,4))
+                      ribbon([root_path[i] for i in ridx],[mapping[i] for i in ridx],
+                          [root_normals[i] for i in ridx],.0055,row%4)
                       # Taper towards the gathered high tie, preserving distinct rows.
                       last=path[-1].copy();last_anchor=mapping[-1]
-                      offset=Vector((x*.007,0,.002*math.cos(row)))
+                      offset=Vector((x*.011,0,.004*math.cos(row)))
                       for j in range(1,9):
                           t=j/8
                           path.append(last.lerp(tie+offset,t)+Vector((0,0,.003*math.sin(math.pi*t))))
@@ -971,27 +979,36 @@ jobs:
                       tail_len=spec['tail_length']*rng.uniform(.72,1.23)
                       for j in range(1,20):
                           t=j/19
-                          path.append(start+Vector((x*.022*t,.019*t+.016*math.sin(t*math.pi/2),.010*math.sin(math.pi*t)-tail_len*t*t)))
+                          path.append(start+Vector((x*.032*t,.024*t+.020*math.sin(t*math.pi/2),.014*math.sin(math.pi*t)-tail_len*t*t)))
                           mapping.append(last_anchor)
                       guide(path,'braid_%02d'%row,'braid',free_start)
                       # Intertwined helical strands, individually shaded and separately modeled.
                       for strand in range(3):
-                          tube(path,mapping,.00160,.00173,2*math.pi*strand/3,13.5,sides=6)
+                          tube(path,mapping,.00203,.00205,2*math.pi*strand/3,14.5,sides=6)
                   # A compact binding ring around the gathered bundle.
                   ring=[];ringmap=[]
                   for k in range(33):
                       ang=2*math.pi*k/32
-                      ring.append(tie+Vector((.011*math.cos(ang),.001,.008*math.sin(ang))))
+                      ring.append(tie+Vector((.015*math.cos(ang),.001,.011*math.sin(ang))))
                       ringmap.append((tie_tri,tie_w))
                   tube(ring,ringmap,.0018,sides=6,band=True)
-                  # Fine root ribbons along the braid rows enhance the visible scalp partings.
-                  # No base cap here, so the scalp remains visible.
+                  # Fine irregular baby-hair ribbons along frontal and temporal edges.
+                  for k in range(44):
+                      ph=-1.46+2.92*(k+.5)/44+rng.uniform(-.012,.012)
+                      th=hairline(ph)-rng.uniform(.035,.075)
+                      pp=[];aa=[];nn=[]
+                      for j in range(5):
+                          t=j/4
+                          q=ray_direction(ph+.035*math.sin(math.pi*t),th+.055*t)
+                          p,n,tri,w=sample_surface(q)
+                          pp.append(p+n*(.0011+.00055*math.sin(math.pi*t)));aa.append((tri,w));nn.append(n)
+                      ribbon(pp,aa,nn,rng.uniform(.0007,.00125),k%4)
               else:
                   foundation()
                   # Root distribution is stratified. The front sweeps back to the sides,
                   # then free lengths hang outside the ears and taper towards the neck.
-                  for ring in range(1,10):
-                      frac=ring/10
+                  for ring in range(1,12):
+                      frac=ring/12
                       count=18+ring*2
                       for k in range(count):
                           phi=2*math.pi*(k+.5*(ring%2)+rng.uniform(-.22,.22))/count
@@ -1000,21 +1017,23 @@ jobs:
                           phi0=math.atan2(math.sin(phi),math.cos(phi))
                           absphi=abs(phi0)
                           # Direct the hair behind the ears rather than covering the face.
-                          end_phi=side*min(math.pi,max(1.63,absphi+.55+spec['sweep']*(1-frac)))
-                          end_theta=hairline(end_phi)-.07
+                          end_phi=side*min(math.pi,max(1.48+rng.uniform(-.12,.12),absphi+.40+spec['sweep']*(1-frac)))
+                          end_theta=hairline(end_phi)-rng.uniform(.04,.20)
                           path=[];mapping=[];normals=[]
                           release=None
                           phase=rng.uniform(0,2*math.pi)
-                          length=spec['length']*rng.uniform(.70,1.24)*(.78+.22*frac)
-                          for j in range(16):
-                              t=j/15
+                          length=spec['length']*rng.uniform(.54,1.20)*(.68+.32*frac)
+                          layer=(ring%3)/2
+                          width=rng.uniform(.0068,.0118)*(1.10-.25*layer)
+                          for j in range(21):
+                              t=j/20
                               if t<=.60:
                                   q=t/.60
                                   blend=q*q*(3-2*q)
                                   ph=phi0+(end_phi-phi0)*blend
                                   th=theta+(end_theta-theta)*blend
                                   p,n,tri,w=sample_surface(ray_direction(ph,th))
-                                  h=.0028+.0075*math.sin(math.pi*q*.88)+.004*(1-frac)
+                                  h=.008+.0095*math.sin(math.pi*q*.88)+.007*(1-frac)+.004*layer
                                   point=p+n*h
                                   release=(point.copy(),n.copy(),(tri,w),ph)
                               else:
@@ -1025,12 +1044,12 @@ jobs:
                                   outward.normalize()
                                   # Physical free segment; root anchor stays fixed while tips extend.
                                   wave=spec['waves']*math.sin(2*math.pi*q+phase)*math.sin(math.pi*q)
-                                  point=root+outward*(.008*q+wave)+Vector((side*.005*q,.014*q,-length*q))
+                                  point=root+outward*((.014+.012*layer)*q+wave)+Vector((side*.009*q,.020*q,-length*q))
                                   tri,w=anchor
                                   n=(outward*.9+Vector((0,.18,.13))).normalized()
                               path.append(point);mapping.append((tri,w));normals.append(n)
-                          guide(path,'flow_%03d'%len(groups),'long_lock',10)
-                          ribbon(path,mapping,normals,rng.uniform(.0052,.0092),rng.randrange(4))
+                          guide(path,'flow_%03d'%len(groups),'long_lock',13)
+                          ribbon(path,mapping,normals,width,rng.randrange(4))
               assert len(verts)>1000 and len(verts)<35000,(label,len(verts))
               mesh_h=bpy.data.meshes.new(label+'_Mesh');mesh_h.from_pydata(verts,[],faces);mesh_h.update()
               hair=bpy.data.objects.new(label+'_Hair',mesh_h)
@@ -1084,13 +1103,13 @@ jobs:
               hair.hide_render=True;hair.hide_set(True)
           apply_recipe(star)
           new_hairs['03-tied-braids'].hide_render=False;new_hairs['03-tied-braids'].hide_set(False)
-          audit={'hair':'Hair DNA 004','method':'intertwined braid tubes and free-length flow ribbons','hair_dna':specs,
+          audit={'hair':'Hair DNA 004.1','method':'textured braid underlayer, dense root fans and layered long flow','hair_dna':specs,
            'variants':audit_variants,'atlas':[W,H],'alpha_cutoff':.26,'preset':star,
            'scope':'Blender render review and separate GLBs. Game alpha cutout quality, clipping under animation, and mobile performance require Godot testing.'}
           (study_dir/'hair-audit.json').write_text(json.dumps(audit,indent=2))
-          print('HORIZON_HAIR_DNA_004',json.dumps(audit),flush=True)
+          print('HORIZON_HAIR_DNA_004_1',json.dumps(audit),flush=True)
           bpy.ops.file.pack_all()
-          bpy.ops.wm.save_as_mainfile(filepath=str(out/'horizon-hair-dna-004.blend'))
+          bpy.ops.wm.save_as_mainfile(filepath=str(out/'horizon-hair-dna-004-1.blend'))
           PY
           blender --background --python-exit-code 1 --python /tmp/mpfb_test.py
       - uses: actions/upload-artifact@v4
