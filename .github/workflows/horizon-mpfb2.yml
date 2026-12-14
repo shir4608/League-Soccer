@@ -1,4 +1,4 @@
-name: Horizon Hair Studio - Textured Crop 001
+name: Horizon Hair Studio - Crop 002
 on:
   push:
     branches: [horizon-blender-lab]
@@ -781,159 +781,219 @@ jobs:
               # Low taper at temples/nape, irregular rather than a ruler-straight hairline.
               f=math.cos(phi)
               return math.radians(62+24*(1-f)+5*math.sin(phi)**2+1.7*math.sin(phi*7)+.8*math.sin(phi*19))
-          # Generate four different alpha strand strips in a shared 1024x512 atlas.
-          # Thin translucent edge strands and slightly varied brown fiber tones.
-          W,H=1024,512
+          # Hair Studio 002: continuous scalp foundation + overlapping directional clumps.
+          # A single shared atlas contains the close-cropped scalp and four tuft textures.
+          W=H=1024
           atlas=np.zeros((H,W,4),dtype=np.float32)
-          yy,xx=np.mgrid[0:H,0:W//4]
-          u=(xx+.5)/(W//4);v=(yy+.5)/H
+          random_np=np.random.default_rng(27032)
+          yy,xx=np.mgrid[0:512,0:1024]
+          u=(xx+.5)/1024;v=(yy+.5)/512
+          phi=u*2*math.pi
+          fade_start=.73+.20*np.maximum(0,np.cos(phi))**4
+          fade=np.clip((1-v)/(1-fade_start),0,1)
+          fade=fade*fade*(3-2*fade)
+          grain=random_np.random(u.shape)
+          fiber=.5+.5*np.cos(2*math.pi*(u*290+.9*np.sin(v*8+phi)+.4*np.sin(v*27+phi*4)))
+          tone=(.78+.25*fiber+.12*grain)*(1+.17*v)
+          basecolor=np.array([.043,.023,.012])
+          atlas[512:,:,:3]=tone[...,None]*basecolor
+          # Fine coverage noise at the edge, but continuous dense coverage across crown.
+          atlas[512:,:,3]=np.clip(fade*1.18-(grain-.5)*.18*(1-fade),0,1)
+          yy,xx=np.mgrid[0:512,0:256]
+          u=(xx+.5)/256;v=(yy+.5)/512
+          rng=random.Random(9217)
           for tile in range(4):
-              alpha=np.zeros_like(u);rgb=np.zeros((*u.shape,3),dtype=np.float64)
-              for j in range(32):
-                  root=.07+.86*(j+.5)/32+rng.uniform(-.013,.013)
-                  tip=.5+(root-.5)*rng.uniform(.16,.90)+rng.uniform(-.045,.045)
-                  end=rng.uniform(.70,1.02)
-                  path=root+(tip-root)*v+.024*np.sin(v*math.pi*1.8+rng.uniform(0,6.28))*v
-                  width=rng.uniform(.010,.025)*(1-.70*v)
-                  strand=np.exp(-((u-path)/np.maximum(width,.002))**2*1.8)
-                  strand*=np.clip((end-v)*45,0,1)*np.clip(v*80+0.55,0,1)
-                  tone=rng.uniform(.7,1.45)
-                  color=np.array([.115,.066,.035])*tone
-                  rgb+=strand[...,None]*color
-                  alpha+=strand
-              color=rgb/np.maximum(alpha[...,None],1e-5)
-              # Alpha is intentionally cut out near card borders and tips.
-              tex=np.concatenate([np.clip(color,0,1),np.clip(alpha*.91,0,1)[...,None]],axis=2)
-              atlas[:,tile*256:(tile+1)*256]=tex
-          image=bpy.data.images.new('HorizonHairStrands',width=W,height=H,alpha=True)
+              a=np.zeros_like(u);rgb=np.zeros((*u.shape,3),dtype=np.float64)
+              for k in range(52):
+                  root=.045+.91*(k+.5)/52+rng.uniform(-.009,.009)
+                  tip=.50+(root-.50)*rng.uniform(.30,.86)+rng.uniform(-.05,.05)
+                  end=rng.uniform(.73,.999)
+                  path=root+(tip-root)*v+.018*np.sin(v*math.pi*1.5+rng.uniform(0,6.28))*v
+                  width=rng.uniform(.010,.019)*(1-.57*v)
+                  coverage=np.exp(-((u-path)/np.maximum(width,.002))**2*1.4)
+                  coverage*=np.clip((end-v)*55,0,1)
+                  tone=rng.uniform(.65,1.55)*(.72+.39*v)
+                  rgb+=coverage[...,None]*np.array([.052,.029,.014])*tone[...,None]
+                  a+=coverage
+              color=np.where(a[...,None]>1e-5,rgb/np.maximum(a[...,None],1e-5),basecolor)
+              edge=np.clip(np.minimum(u,1-u)*38,0,1)
+              alpha=np.clip(a*.92,0,1)*edge
+              atlas[:512,tile*256:(tile+1)*256]=np.concatenate([np.clip(color,0,1),alpha[...,None]],axis=2)
+          image=bpy.data.images.new('HorizonCrop002Atlas',width=W,height=H,alpha=True)
           image.pixels.foreach_set(atlas.astype(np.float32).ravel())
-          image.filepath_raw=str(study_dir/'crop-strands.png');image.file_format='PNG';image.save()
-          image=bpy.data.images.load(str(study_dir/'crop-strands.png'),check_existing=False)
+          image.filepath_raw=str(study_dir/'crop-002-atlas.png');image.file_format='PNG';image.save()
+          image=bpy.data.images.load(str(study_dir/'crop-002-atlas.png'),check_existing=False)
           image.pack()
-          mat=bpy.data.materials.new('HorizonCropHairCards');mat.use_nodes=True
+          mat=bpy.data.materials.new('HorizonCrop002Hair');mat.use_nodes=True
           nt=mat.node_tree;b=principal(mat)
           tex=nt.nodes.new('ShaderNodeTexImage');tex.image=image
           nt.links.new(tex.outputs['Color'],b.inputs['Base Color'])
           nt.links.new(tex.outputs['Alpha'],b.inputs['Alpha'])
-          scalar(b,'Roughness',.78);scalar(b,'Specular IOR Level',.24);scalar(b,'Metallic',0)
+          scalar(b,'Roughness',.87);scalar(b,'Specular IOR Level',.13);scalar(b,'Metallic',0)
+          scalar(b,'Coat Weight',0)
           mat.use_backface_culling=False
-          # Native Blender guide splines retain individual editable paths for inspection.
-          guides=bpy.data.curves.new('HorizonCropEditableGuides','CURVE')
-          guides.dimensions='3D'
-          guide_obj=bpy.data.objects.new('HorizonCropGuides',guides)
-          bpy.context.collection.objects.link(guide_obj);guide_obj.matrix_world=head.matrix_world.copy()
-          guide_obj.hide_render=True;guide_obj.hide_set(True)
-          verts=[];faces=[];uvs=[];anchors=[];card_counts={'taper':0,'top':0}
-          def add_card(phi,theta,top):
-              d=ray_direction(phi,theta)
-              p,n,tri,w=scalp(d)
-              # Sweep forward with a small lateral bias and irregular individual directions.
-              flow=Vector((.28,-1,-.10)) if top else Vector((.06,-.28,-1))
-              flow-=d*flow.dot(d)
-              if flow.length<1e-5:flow=Vector((1,0,0))
-              flow.normalize()
-              side=d.cross(flow).normalized()
-              flow=(flow+side*rng.uniform(-.32,.32)).normalized()
-              travel=rng.uniform(.22,.48) if top else rng.uniform(.065,.18)
-              width=rng.uniform(.0038,.0078) if top else rng.uniform(.0026,.0050)
-              lift=rng.uniform(.008,.019) if top else rng.uniform(.0015,.004)
-              segments=5 if top else 3
-              path=[];mapping=[]
-              for step in range(segments+1):
-                  t=step/segments
-                  q=(d+flow*(travel*t)).normalized()
-                  th=math.acos(max(-1,min(1,q.z)));ph=math.atan2(q.x,-q.y)
-                  limit=boundary(ph)+(math.radians(7) if top else math.radians(1.5))
-                  if th>limit:q=ray_direction(ph,limit)
-                  loc,nor,ids3,weights3=scalp(q)
-                  h=.0005+lift*math.sin(math.pi*t*.90)
-                  if top:h+=.0025*(1-t)
-                  path.append(loc+nor*h)
-                  mapping.append((nor,ids3,weights3))
-              if (path[-1]-path[0]).length<.003:return
-              spline=guides.splines.new('POLY');spline.points.add(len(path)-1)
-              for point,loc in zip(spline.points,path):point.co=(*loc,1)
-              start=len(verts);tile=rng.randrange(4)
-              for j,loc in enumerate(path):
-                  t=j/segments;nor,ids3,weights3=mapping[j]
-                  tangent=path[min(j+1,segments)]-path[max(0,j-1)]
-                  lateral=nor.cross(tangent)
-                  if lateral.length<1e-7:lateral=side.copy()
-                  lateral.normalize()
-                  half=width*(.8+.4*math.sin(math.pi*t))*(1-.64*t)
-                  for sign in (-1,1):
-                      verts.append(loc+lateral*half*sign)
-                      anchors.append((ids3,weights3))
-                      u0=.012 if sign<0 else .988
-                      uvs.append(((tile+u0)/4,t*.985+.0075))
-                  if j<segments:faces.append((start+j*2,start+j*2+1,start+j*2+3,start+j*2+2))
-              card_counts['top' if top else 'taper']+=1
-          # Stratified coverage over the scalp; staggered grid avoids rows of identical locks.
-          for ring in range(1,19):
-              frac=ring/18
-              count=max(9,int(96*math.sin(frac*1.5)))
-              for k in range(count):
-                  phi=2*math.pi*(k+(ring%2)*.5+rng.uniform(-.38,.38))/count
-                  theta=boundary(phi)*max(.015,min(1,(ring+rng.uniform(-.42,.42))/18))
-                  add_card(phi,theta,False)
-          # Top locks and textured fringe. Vary crown lengths, don't cover the eyes.
-          for k in range(430):
-              phi=rng.uniform(0,2*math.pi)
-              theta=math.acos(1-rng.random()*(1-math.cos(math.radians(62))))
-              if theta<boundary(phi)-.08:add_card(phi,theta,True)
-          assert len(verts)>5000 and len(verts)<26000,(len(verts),card_counts)
-          mesh_h=bpy.data.meshes.new('HorizonTexturedCropMesh')
-          mesh_h.from_pydata(verts,[],faces);mesh_h.update()
-          hair=bpy.data.objects.new('HorizonTexturedCrop',mesh_h)
-          bpy.context.collection.objects.link(hair);hair.matrix_world=head.matrix_world.copy()
-          mesh_h.materials.append(mat)
-          uv=mesh_h.uv_layers.new(name='UVMap')
-          for poly in mesh_h.polygons:
-              poly.use_smooth=True
-              for li in poly.loop_indices:uv.data[li].uv=uvs[mesh_h.loops[li].vertex_index]
-          hair.shape_key_add(name='Basis')
-          # Transfer every facial shape by barycentric scalp anchors, including zero deltas.
           head_keys=head.data.shape_keys.key_blocks
-          max_move={}
-          for name in exported:
-              source=head_keys[name]
-              deltas=[a.co-b for a,b in zip(source.data,neutral)]
-              sk=hair.shape_key_add(name=name)
-              max_d=0
-              for j,(tri,w) in enumerate(anchors):
-                  delta=sum((deltas[i]*weight for i,weight in zip(tri,w)),Vector((0,0,0)))
-                  sk.data[j].co=verts[j]+delta;max_d=max(max_d,delta.length)
-              sk.value=0;max_move[name]=max_d
-          assert len(hair.data.shape_keys.key_blocks)-1==len(exported)
-          assert max(max_move.values())>.001
-          objects.append(hair)
+          morph_deltas={name:[a.co-b for a,b in zip(head_keys[name].data,neutral)] for name in exported}
+          # Three carefully related silhouettes, all on the exact same face.
+          specs={
+           '01-clean':{'seed':201,'volume':.0055,'extra':.0038,'sweep':.55,'spread':.10,'travel':.37,'width':.0070,'top_rings':9},
+           '02-star':{'seed':202,'volume':.0080,'extra':.0070,'sweep':.32,'spread':.19,'travel':.44,'width':.0081,'top_rings':10},
+           '03-messy':{'seed':203,'volume':.0070,'extra':.0085,'sweep':.12,'spread':.36,'travel':.41,'width':.0074,'top_rings':10}
+          }
+          def hairline(phi):
+              # The temple boundary rises above the ear; the rear follows the nape.
+              return boundary(phi)-math.radians(5*math.exp(-((abs(math.atan2(math.sin(phi),math.cos(phi)))-1.57)/.33)**2))
+          def shell_height(phi,theta,spec):
+              crown=max(0,1-(theta/1.38)**2)**1.6
+              front=.78+.22*math.cos(phi)
+              return .00065+spec['volume']*crown*front
+          def build_crop(label,spec):
+              rng=random.Random(spec['seed'])
+              verts=[];faces=[];uvs=[];anchors=[]
+              cards={'transition':0,'top':0,'fringe':0}
+              guides=bpy.data.curves.new(label+'_EditableGuides','CURVE');guides.dimensions='3D'
+              guide_obj=bpy.data.objects.new(label+'_Guides',guides)
+              bpy.context.collection.objects.link(guide_obj);guide_obj.matrix_world=head.matrix_world.copy()
+              guide_obj.hide_render=True;guide_obj.hide_set(True)
+              def vertex(loc,tri,w,uv):
+                  i=len(verts);verts.append(loc);anchors.append((tri,w));uvs.append(uv);return i
+              # Continuous shaped foundation. Dense at the crown, fine coverage fades at the edge.
+              # Duplicate UV seam deliberately; positions and anchor weights remain consistent.
+              rings=24;around=80
+              p,n,tri,w=scalp(Vector((0,0,1)))
+              pole=vertex(p+n*shell_height(0,0,spec),tri,w,(.5,.502))
+              for r in range(1,rings+1):
+                  frac=r/rings
+                  for k in range(around+1):
+                      phi=2*math.pi*k/around
+                      theta=hairline(phi)*frac
+                      p,n,tri,w=scalp(ray_direction(phi,theta))
+                      vertex(p+n*shell_height(phi,theta,spec),tri,w,(k/around*.998+.001,.502+frac*.496))
+              for k in range(around):faces.append((pole,1+k,2+k))
+              for r in range(rings-1):
+                  for k in range(around):
+                      a=1+r*(around+1)+k;c=a+around+1
+                      faces.append((a,c,c+1,a+1))
+              base_vertices=len(verts);base_faces=len(faces)
+              def card(phi,theta,kind):
+                  d=ray_direction(phi,theta)
+                  top=kind!='transition'
+                  flow=Vector((spec['sweep'],-1,-.10)) if top else Vector((.05,-.16,-1))
+                  flow-=d*flow.dot(d)
+                  if flow.length<1e-5:flow=Vector((1,0,0))-d*d.x
+                  flow.normalize();side=d.cross(flow).normalized()
+                  jitter=spec['spread'] if top else .12
+                  flow=(flow+side*rng.uniform(-jitter,jitter)).normalized()
+                  travel=spec['travel']*rng.uniform(.78,1.22) if top else rng.uniform(.15,.23)
+                  if kind=='fringe':travel*=.72
+                  width=spec['width']*rng.uniform(.82,1.24) if top else rng.uniform(.0044,.0060)
+                  lift=spec['extra']*rng.uniform(.72,1.23) if top else rng.uniform(.0007,.002)
+                  segments=6 if top else 4
+                  path=[];mapping=[]
+                  for j in range(segments+1):
+                      t=j/segments
+                      q=(d+flow*travel*t+side*.035*math.sin(t*math.pi)*rng.uniform(.85,1.15)).normalized()
+                      th=math.acos(max(-1,min(1,q.z)));ph=math.atan2(q.x,-q.y)
+                      limit=hairline(ph)+(math.radians(4.0) if kind=='fringe' else -.025)
+                      if th>limit:q=ray_direction(ph,limit);th=limit
+                      loc,nor,ids3,weights3=scalp(q)
+                      h=shell_height(ph,th,spec)+.0006+lift*math.sin(math.pi*t*.94)
+                      if kind=='fringe':h-=.0013*t
+                      path.append(loc+nor*h);mapping.append((nor,ids3,weights3))
+                  if (path[-1]-path[0]).length<.003:return
+                  spline=guides.splines.new('POLY');spline.points.add(len(path)-1)
+                  for point,loc in zip(spline.points,path):point.co=(*loc,1)
+                  start=len(verts);tile=rng.randrange(4)
+                  for j,loc in enumerate(path):
+                      t=j/segments;nor,ids3,weights3=mapping[j]
+                      tangent=path[min(j+1,segments)]-path[max(0,j-1)]
+                      lateral=nor.cross(tangent)
+                      if lateral.length<1e-7:lateral=side.copy()
+                      lateral.normalize()
+                      half=width*(.82+.27*math.sin(math.pi*t))*(1-.57*t)
+                      for sign in (-1,1):
+                          # A shallow arch gives clumps volume without spiky upright cards.
+                          vertex(loc+lateral*half*sign-nor*.00045,ids3,weights3,
+                                 ((tile+(.012 if sign<0 else .988))/4,.002+t*.494))
+                      if j<segments:faces.append((start+j*2,start+j*2+1,start+j*2+3,start+j*2+2))
+                  cards[kind]+=1
+              # No isolated lower-side cards: taper is produced by the continuous scalp layer.
+              for ring in range(3):
+                  count=24
+                  for k in range(count):
+                      phi=2*math.pi*(k+(ring%2)*.5+rng.uniform(-.21,.21))/count
+                      theta=hairline(phi)*(.56+ring*.087+rng.uniform(-.023,.023))
+                      if theta>.72:card(phi,theta,'transition')
+              # Ordered, slightly staggered crown roots and aligned comb direction.
+              for r in range(1,spec['top_rings']+1):
+                  frac=r/spec['top_rings']
+                  count=max(8,int(37*math.sin(frac*1.44)))
+                  for k in range(count):
+                      phi=2*math.pi*(k+(r%2)*.5+rng.uniform(-.29,.29))/count
+                      theta=(.085+.91*frac)+rng.uniform(-.036,.036)
+                      if theta<hairline(phi)-.11:card(phi,theta,'top')
+              for k in range(27):
+                  phi=-.79+1.58*(k+.5)/27+rng.uniform(-.018,.018)
+                  theta=hairline(phi)-rng.uniform(.19,.30)
+                  card(phi,theta,'fringe')
+              total=sum(cards.values())
+              assert 250<=total<=450,(label,cards)
+              mesh_h=bpy.data.meshes.new(label+'_Mesh');mesh_h.from_pydata(verts,[],faces);mesh_h.update()
+              hair=bpy.data.objects.new(label+'_Hair',mesh_h)
+              bpy.context.collection.objects.link(hair);hair.matrix_world=head.matrix_world.copy()
+              mesh_h.materials.append(mat)
+              uv=mesh_h.uv_layers.new(name='UVMap')
+              for poly in mesh_h.polygons:
+                  poly.use_smooth=True
+                  for li in poly.loop_indices:uv.data[li].uv=uvs[mesh_h.loops[li].vertex_index]
+              hair.shape_key_add(name='Basis')
+              max_move=0
+              for name,deltas in morph_deltas.items():
+                  sk=hair.shape_key_add(name=name)
+                  for j,(tri,w) in enumerate(anchors):
+                      delta=deltas[tri[0]]*w[0]+deltas[tri[1]]*w[1]+deltas[tri[2]]*w[2]
+                      sk.data[j].co=verts[j]+delta;max_move=max(max_move,delta.length)
+                  sk.value=0
+              assert len(hair.data.shape_keys.key_blocks)-1==len(exported)
+              assert max_move>.001
+              return hair,{'cards':cards,'card_count':total,'base_vertices':base_vertices,'base_faces':base_faces,
+                'vertices':len(verts),'faces':len(faces),'morphs':len(exported),'max_morph_displacement':max_move}
+          def export_crop(hair,label):
+              bpy.ops.object.select_all(action='DESELECT');hair.select_set(True);bpy.context.view_layer.objects.active=hair
+              hair_file=study_dir/(label+'.glb')
+              bpy.ops.export_scene.gltf(filepath=str(hair_file),export_format='GLB',use_selection=True,export_apply=False,export_morph=True,export_animations=False)
+              blob=hair_file.read_bytes();size,typ=struct.unpack_from('<I4s',blob,12)
+              g=json.loads(blob[20:20+size])
+              assert len(g['meshes'])==1 and set(g['meshes'][0].get('extras',{}).get('targetNames',[]))==set(exported)
+              assert g.get('images') and g.get('materials')
+              for m in g['materials']:
+                  m['alphaMode']='MASK';m['alphaCutoff']=.26;m['doubleSided']=True
+                  assert m.get('pbrMetallicRoughness',{}).get('baseColorTexture')
+              j=json.dumps(g,separators=(',',':')).encode();j+=b' '*((-len(j))%4)
+              tail=blob[20+size:]
+              hair_file.write_bytes(struct.pack('<4sII',b'glTF',2,20+len(j)+len(tail))+struct.pack('<I4s',len(j),b'JSON')+j+tail)
+              return hair_file.stat().st_size
           for obj in hair_library.values():obj.hide_render=True;obj.hide_set(True)
-          hair.hide_set(False);hair.hide_render=False
-          # Export neutral cards separately; set the game material to alpha cutout in GLB.
-          apply_recipe({})
-          bpy.ops.object.select_all(action='DESELECT');hair.select_set(True);bpy.context.view_layer.objects.active=hair
-          hair_file=study_dir/'textured-crop.glb'
-          bpy.ops.export_scene.gltf(filepath=str(hair_file),export_format='GLB',use_selection=True,export_apply=False,export_morph=True,export_animations=False)
-          blob=hair_file.read_bytes();size,typ=struct.unpack_from('<I4s',blob,12)
-          g=json.loads(blob[20:20+size])
-          assert len(g['meshes'])==1 and set(g['meshes'][0].get('extras',{}).get('targetNames',[]))==set(exported)
-          assert g.get('images') and g.get('materials')
-          for m in g['materials']:
-              m['alphaMode']='MASK';m['alphaCutoff']=.32;m['doubleSided']=True
-              assert m.get('pbrMetallicRoughness',{}).get('baseColorTexture')
-          j=json.dumps(g,separators=(',',':')).encode();j+=b' '*((-len(j))%4)
-          tail=blob[20+size:]
-          hair_file.write_bytes(struct.pack('<4sII',b'glTF',2,20+len(j)+len(tail))+struct.pack('<I4s',len(j),b'JSON')+j+tail)
+          audit_variants={};new_hairs={}
+          for label,spec in specs.items():
+              apply_recipe({})
+              hair,report=build_crop(label,spec)
+              objects.append(hair);new_hairs[label]=hair
+              report['glb_bytes']=export_crop(hair,label)
+              audit_variants[label]=report
+              print('HORIZON_CROP_VARIANT',label,json.dumps(report),flush=True)
+              apply_recipe(star)
+              for deg in (0,40,90,180):render_angle(label,deg)
+              hair.hide_render=True;hair.hide_set(True)
           apply_recipe(star)
-          for deg in (0,40,90,180):render_angle('01-textured-crop',deg)
-          audit={'hair':'Textured Crop 001','method':'native Blender guide curves and textured hair cards',
-           'cards':card_counts,'vertices':len(verts),'quads':len(faces),'morphs':len(exported),
-           'max_morph_displacement':max(max_move.values()),'atlas':[W,H],'alpha_cutoff':.32,
-           'preset':star,'scope':'Blender review and standalone GLB; mobile performance and Godot integration not tested'}
+          new_hairs['02-star'].hide_render=False;new_hairs['02-star'].hide_set(False)
+          audit={'hair':'Crop 002','method':'continuous scalp foundation + groomed alpha cards',
+           'variants':audit_variants,'atlas':[W,H],'alpha_cutoff':.26,'preset':star,
+           'scope':'Blender render review and separate GLBs. Game alpha cutout quality, clipping under animation, and mobile performance require Godot testing.'}
           (study_dir/'hair-audit.json').write_text(json.dumps(audit,indent=2))
-          print('HORIZON_HAIR_STUDIO',json.dumps(audit))
+          print('HORIZON_HAIR_STUDIO_002',json.dumps(audit),flush=True)
           bpy.ops.file.pack_all()
-          bpy.ops.wm.save_as_mainfile(filepath=str(out/'horizon-hair-studio.blend'))
+          bpy.ops.wm.save_as_mainfile(filepath=str(out/'horizon-hair-studio-002.blend'))
           PY
           blender --background --python-exit-code 1 --python /tmp/mpfb_test.py
       - uses: actions/upload-artifact@v4
