@@ -1,0 +1,492 @@
+name: Horizon Living Hair Lab 002 - Gravity and Long Flow
+on:
+  push:
+    branches: [horizon-blender-lab]
+    paths: ['.github/workflows/horizon-living-hair-002.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+jobs:
+  mpfb:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install official Blender 4.2 LTS
+        run: |
+          mkdir -p review
+          archive=blender-4.2.3-linux-x64.tar.xz
+          downloaded=0
+          for base in https://mirror.blender.org/release/Blender4.2 https://download.blender.org/release/Blender4.2 https://ftp.blender.org/release/Blender4.2 https://mirror.nju.edu.cn/blender/blender-release/Blender4.2; do
+            echo "Trying Blender source: $base"
+            rm -f /tmp/blender.tar.xz
+            if curl -fL --retry 1 --connect-timeout 20 --max-time 240 "$base/$archive" -o /tmp/blender.tar.xz && test "$(stat -c%s /tmp/blender.tar.xz)" = 351870156 && xz -t /tmp/blender.tar.xz; then
+              downloaded=1
+              break
+            fi
+          done
+          test "$downloaded" = 1 || { echo "::error::All Blender download sources failed"; exit 1; }
+          tar -xf /tmp/blender.tar.xz -C /tmp
+          echo "/tmp/blender-4.2.3-linux-x64" >> "$GITHUB_PATH"
+      - name: Retrieve verified Hair Polish 002 assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir -p /tmp/polish /tmp/shell-lab review/living-hair-002
+          gh run download 49242551057 --repo "${GITHUB_REPOSITORY}" --name horizon-hair-polish-002-review --dir /tmp/polish
+          mkdir -p /tmp/heritage
+          gh run download 49239365286 --repo "$GITHUB_REPOSITORY" --name horizon-heritage-001-review --dir /tmp/heritage
+          test -n "$(find /tmp/heritage -name 'horizon-heritage-001.blend' -print -quit)"
+          find /tmp/polish -name 'horizon-hair-polish-002.blend' -print
+          test -n "$(find /tmp/polish -name 'horizon-hair-polish-002.blend' -print -quit)"
+      - name: Install Godot 4.8 and software OpenGL
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq xvfb xauth libgl1-mesa-dri libgl1 libxcursor1 libxinerama1 libxi6 libxrandr2
+          curl -fL --retry 2 --connect-timeout 20 --max-time 240 https://github.com/godotengine/godot-builds/releases/download/4.8-stable/Godot_v4.8-stable_linux.x86_64.zip -o /tmp/godot.zip
+          unzip -q /tmp/godot.zip -d /tmp/godot
+          chmod +x /tmp/godot/Godot_v4.8-stable_linux.x86_64
+          ln -s /tmp/godot/Godot_v4.8-stable_linux.x86_64 /tmp/godot/godot
+          /tmp/godot/godot --version | tee /tmp/godot-version.txt
+          grep -E '^4\.8\.stable' /tmp/godot-version.txt
+          echo /tmp/godot >> "$GITHUB_PATH"
+      - name: Extract static STAR previews with separate scalp geometry
+        run: |
+          cat > /tmp/extract.py <<'PY'
+          import bpy,bmesh,json
+          from pathlib import Path
+          from mathutils import Vector
+          out=Path('/tmp/shell-lab')
+          scene=bpy.context.scene
+          dg=bpy.context.evaluated_depsgraph_get()
+          head=bpy.data.objects['HorizonFace']
+          face_parts=[head]+[o for o in scene.objects if o.type=='MESH' and (o.name.startswith('HorizonEye_') or o.name.startswith('HorizonEyebrows') or o.name.startswith('HorizonEyelashes'))]
+          assert len(face_parts)>=5,[o.name for o in face_parts]
+          labels=['02-modern-quiff','03-tied-braids','10-natural-afro','04-long-flow']
+          lib=next(Path('/tmp/heritage').rglob('horizon-heritage-001.blend'))
+          with bpy.data.libraries.load(str(lib),link=False) as (src,dst):
+              names=[n for n in src.objects if n.startswith('04-long-flow_Hair')]
+              assert len(names)==1,names
+              dst.objects=names
+          long=dst.objects[0];scene.collection.objects.link(long)
+          long.hide_set(False);long.hide_render=False
+          for key in list(long.data.shape_keys.key_blocks)[1:]:
+              ref=head.data.shape_keys.key_blocks.get(key.name)
+              key.value=ref.value if ref else 0.
+          bpy.context.view_layer.update()
+          long.hide_set(True)
+          def copy_mesh(src,name,only=None):
+              mesh=bpy.data.meshes.new_from_object(src.evaluated_get(dg),preserve_all_data_layers=True,depsgraph=dg)
+              if only is not None:
+                  bm=bmesh.new();bm.from_mesh(mesh)
+                  bad=[f for f in bm.faces if not only(f.material_index)]
+                  bmesh.ops.delete(bm,geom=bad,context='FACES')
+                  loose=[v for v in bm.verts if not v.link_faces]
+                  if loose:bmesh.ops.delete(bm,geom=loose,context='VERTS')
+                  bm.to_mesh(mesh);bm.free();mesh.update()
+              assert len(mesh.polygons)>0,name
+              obj=bpy.data.objects.new(name,mesh);scene.collection.objects.link(obj)
+              obj.matrix_world=src.matrix_world.copy()
+              return obj
+          def motion_uv(hair,label):
+              if label=='04-long-flow':
+                  # Source builder: 1945 foundation verts, 330 cards of 21 x 3 verts.
+                  base=1945;count=base+330*63
+                  assert len(hair.data.vertices)==count,(label,len(hair.data.vertices),count)
+                  meta={'vertex_count':count,'base_vertices':base,'groups':[
+                      {'group':'flow_%03d'%i,'start_vertex':base+i*63,'point_count':21,
+                       'vertices_per_point':3,'root_locked_points':13} for i in range(330)]}
+              else:
+                  meta=json.loads(next(Path('/tmp/polish').rglob(label+'-living-hair.json')).read_text())
+              assert len(hair.data.vertices)==meta['vertex_count']
+              weights=[(0.,.5/12)]*len(hair.data.vertices)
+              for i,g in enumerate(meta['groups']):
+                  n=g['point_count'];k=g['vertices_per_point'];locked=g['root_locked_points']
+                  group=int(g['group'].rsplit('_',1)[-1])%12 if g['group'].startswith('braid_') else i%12
+                  for j in range(n):
+                      t=max(0.,(j-locked+1)/max(1,n-locked))
+                      for v in range(k):
+                          idx=g['start_vertex']+j*k+v
+                          assert meta['base_vertices']<=idx<len(weights)
+                          weights[idx]=(t*t*(3-2*t),(group+.5)/12)
+              assert any(w[0]>0 for w in weights)
+              uv=hair.data.uv_layers.new(name='LivingMotion')
+              for loop in hair.data.loops:uv.data[loop.index].uv=weights[loop.vertex_index]
+              hair.data.uv_layers.active_index=0
+              bpy.context.view_layer.update()
+          audit={}
+          for label in labels:
+              # Identify the polished rather than baseline object by its material slots.
+              found=[o for o in scene.objects if o.type=='MESH' and o.name.startswith(label+'_Hair') and any(m and m.name.endswith('_002_scalp') for m in o.data.materials)]
+              if label=='04-long-flow':found=[long]
+              assert len(found)==1,(label,[o.name for o in found])
+              hair=found[0]
+              hair.hide_set(False);bpy.context.view_layer.update()
+              motion_uv(hair,label)
+              if label=='04-long-flow':
+                  hair.data.materials.append(hair.data.materials[0].copy())
+                  scalp_idx=len(hair.data.materials)-1
+                  for poly in hair.data.polygons:
+                      poly.material_index=scalp_idx if all(v<1945 for v in poly.vertices) else 0
+              else:
+                  scalp_idx=next(i for i,m in enumerate(hair.data.materials) if m and m.name.endswith('_002_scalp'))
+              bpy.context.view_layer.update()
+              parts=[copy_mesh(o,'FacePart_%02d'%i) for i,o in enumerate(face_parts)]
+              parts.append(copy_mesh(hair,'ScalpShellSource',lambda i:i==scalp_idx))
+              parts.append(copy_mesh(hair,'HairLocks',lambda i:i!=scalp_idx))
+              scalp=parts[-2]
+              bpy.ops.object.select_all(action='DESELECT')
+              for p in parts:p.hide_set(False);p.select_set(True)
+              bpy.context.view_layer.objects.active=parts[0]
+              path=out/(label+'.glb')
+              bpy.ops.export_scene.gltf(filepath=str(path),export_format='GLB',use_selection=True,export_animations=False,export_morph=False)
+              assert path.exists() and path.stat().st_size>0
+              audit[label]={'scalp_vertices':len(scalp.data.vertices),'scalp_polygons':len(scalp.data.polygons),'static_preview_bytes':path.stat().st_size}
+              for p in parts:bpy.data.objects.remove(p,do_unlink=True)
+              hair.hide_set(True)
+          (out/'source-audit.json').write_text(json.dumps(audit,indent=2))
+          print('HORIZON_SHELL_SOURCE',json.dumps(audit),flush=True)
+          PY
+          blender --background "$(find /tmp/polish -name 'horizon-hair-polish-002.blend' -print -quit)" --python-exit-code 1 --python /tmp/extract.py
+      - name: Create standalone Godot shell test
+        run: |
+          cd /tmp/shell-lab
+          cat > project.godot <<'GODOT'
+          config_version=5
+          [application]
+          config/name="Horizon Hair Shell Lab"
+          [display]
+          window/size/viewport_width=640
+          window/size/viewport_height=640
+          window/size/window_width_override=640
+          window/size/window_height_override=640
+          [rendering]
+          renderer/rendering_method="gl_compatibility"
+          renderer/rendering_method.mobile="gl_compatibility"
+          textures/default_filters/use_nearest_mipmap_filter=false
+          GODOT
+          cat > scalp_shell.gdshader <<'SHADER'
+          shader_type spatial;
+          render_mode cull_disabled, specular_schlick_ggx;
+          uniform sampler2D scalp_atlas : source_color, filter_linear_mipmap, repeat_disable;
+          uniform float layer_fraction : hint_range(0.0,1.0) = 0.5;
+          uniform float fur_length = 0.003;
+          uniform vec3 hair_tint : source_color = vec3(0.12,0.073,0.042);
+          uniform float density : hint_range(0.0,1.0) = 0.8;
+          float hash2(vec2 p) {
+              return fract(sin(dot(p,vec2(127.1,311.7)))*43758.5453);
+          }
+          void vertex() {
+              VERTEX += NORMAL * fur_length * layer_fraction;
+          }
+          void fragment() {
+              vec4 root = texture(scalp_atlas,UV);
+              if (root.a < 0.27) { discard; }
+              // A fixed random field in UV space: each shell shares follicle roots.
+              vec2 grid = UV * vec2(730.0,430.0);
+              vec2 cell = floor(grid);
+              float seed = hash2(cell);
+              vec2 center = vec2(0.20+0.60*hash2(cell+vec2(19.0,3.0)),
+                                 0.20+0.60*hash2(cell+vec2(5.0,37.0)));
+              vec2 offset = fract(grid)-center;
+              offset.x += layer_fraction * (seed-0.5)*0.34;
+              float radius = mix(0.44,0.15,layer_fraction);
+              float strand_length = mix(0.25,1.0,hash2(cell+vec2(13.0,7.0)));
+              if (seed > density*root.a || layer_fraction > strand_length ||
+                  length(offset*vec2(1.3,0.72)) > radius) { discard; }
+              float tone = mix(0.61,1.14,hash2(cell+vec2(17.0,53.0)));
+              ALBEDO = mix(hair_tint,root.rgb,0.36)*tone*mix(0.75,1.1,layer_fraction);
+              ROUGHNESS = 0.94;
+              SPECULAR = 0.08;
+              METALLIC = 0.0;
+          }
+          SHADER
+          cat > living.gdshader <<'SHADER'
+          shader_type spatial;
+          render_mode cull_disabled;
+          uniform sampler2D atlas : source_color, filter_linear_mipmap, repeat_disable;
+          uniform vec3 offsets[12];
+          uniform sampler2D normal_atlas : hint_normal, filter_linear_mipmap, repeat_disable;
+          uniform bool has_normal=false;
+          uniform float roughness_value=0.85;
+          uniform vec3 proxy_center;
+          uniform vec3 proxy_radius=vec3(0.1);
+          uniform vec4 base_tint : source_color=vec4(1.0);
+          void vertex() {
+              int g=int(clamp(floor(UV2.y*12.0),0.0,11.0));
+              float w=clamp(UV2.x,0.0,1.0);
+              if (w>0.0) {
+                  vec3 r=max(proxy_radius,vec3(0.001));
+                  vec3 start=(VERTEX-proxy_center)/r;
+                  vec3 moved=(VERTEX+offsets[g]*w-proxy_center)/r;
+                  // Only prevent new penetration of an approximate ellipsoid.
+                  // Never push an already embedded rest vertex out or move a fixed root.
+                  float floor_radius=min(length(start),1.0);
+                  if(length(moved)<floor_radius && length(moved)>0.00001) {
+                      moved=normalize(moved)*floor_radius;
+                  }
+                  VERTEX=proxy_center+moved*r;
+              }
+          }
+          void fragment() {
+              vec4 c=texture(atlas,UV);
+              if(c.a<0.26){discard;}
+              ALBEDO=c.rgb*base_tint.rgb;
+              ROUGHNESS=roughness_value;
+              SPECULAR=0.10;
+              if(has_normal){NORMAL_MAP=texture(normal_atlas,UV).rgb;NORMAL_MAP_DEPTH=0.35;}
+          }
+          SHADER
+          cat > compare.gd <<'GDSCRIPT'
+          extends SceneTree
+
+          const LABELS = ["02-modern-quiff", "03-tied-braids", "10-natural-afro", "04-long-flow"]
+          const SHADER = preload("res://scalp_shell.gdshader")
+          var stage: Node3D
+          var camera: Camera3D
+          var report: Dictionary = {}
+          var output: String
+
+          func _initialize() -> void:
+              call_deferred("_run")
+
+          func find_scalp(n: Node) -> MeshInstance3D:
+              if n is MeshInstance3D and str(n.name).begins_with("ScalpShellSource"):
+                  return n as MeshInstance3D
+              for child in n.get_children():
+                  var found := find_scalp(child)
+                  if found != null:
+                      return found
+              return null
+
+          func find_locks(n: Node) -> MeshInstance3D:
+              if n is MeshInstance3D and str(n.name).begins_with("HairLocks"):
+                  return n as MeshInstance3D
+              for child in n.get_children():
+                  var found := find_locks(child)
+                  if found != null:
+                      return found
+              return null
+
+          func mesh_bounds(n: Node, result: Array[AABB]) -> void:
+              if n is MeshInstance3D:
+                  result.append(n.global_transform * n.get_aabb())
+              for child in n.get_children():
+                  mesh_bounds(child,result)
+
+          func capture(filename: String) -> void:
+              await process_frame
+              await RenderingServer.frame_post_draw
+              await RenderingServer.frame_post_draw
+              var image := root.get_texture().get_image()
+              var err := image.save_png(output.path_join(filename))
+              assert(err == OK)
+
+          func _run() -> void:
+              output = OS.get_environment("HORIZON_REVIEW")
+              assert(not output.is_empty())
+              root.size = Vector2i(640,640)
+              stage = Node3D.new()
+              root.add_child(stage)
+              var env := WorldEnvironment.new()
+              env.environment = Environment.new()
+              env.environment.background_mode = Environment.BG_COLOR
+              env.environment.background_color = Color(0.14,0.16,0.19)
+              env.environment.ambient_light_source = Environment.AMBIENT_SOURCE_COLOR
+              env.environment.ambient_light_color = Color(0.80,0.84,0.94)
+              env.environment.ambient_light_energy = 0.65
+              stage.add_child(env)
+              var sun := DirectionalLight3D.new()
+              stage.add_child(sun)
+              sun.rotation_degrees = Vector3(-28,-35,0)
+              sun.light_energy = 1.20
+              var fill := DirectionalLight3D.new()
+              stage.add_child(fill)
+              fill.rotation_degrees = Vector3(-20,145,0)
+              fill.light_energy = 0.43
+              camera = Camera3D.new()
+              stage.add_child(camera)
+              camera.projection = Camera3D.PROJECTION_ORTHOGONAL
+              camera.current = true
+              camera.near = 0.01
+              camera.far = 10.0
+              for label in LABELS:
+                  var packed = load("res://"+label+".glb")
+                  assert(packed is PackedScene,label)
+                  var model: Node3D = packed.instantiate()
+                  stage.add_child(model)
+                  var scalp := find_scalp(model)
+                  assert(scalp != null,label)
+                  var boxes: Array[AABB] = []
+                  mesh_bounds(model,boxes)
+                  assert(not boxes.is_empty())
+                  var bounds: AABB = boxes[0]
+                  for box in boxes:
+                      bounds = bounds.merge(box)
+                  var center := bounds.get_center()
+                  camera.size = maxf(bounds.size.y,bounds.size.x)*1.25
+                  var atlas: Texture2D
+                  # Extract the actual base hair texture from the imported scalp surface.
+                  for i in range(scalp.mesh.get_surface_count()):
+                      var material := scalp.mesh.surface_get_material(i)
+                      if material is StandardMaterial3D:
+                          atlas = material.albedo_texture
+                          if atlas != null:
+                              break
+                  assert(atlas != null,"Missing scalp texture: "+label)
+                  var shells: Array[MeshInstance3D] = []
+                  var layer_count: int = 6
+                  var length_m: float = 0.004 if label == "10-natural-afro" else 0.0024
+                  for i in range(1,layer_count+1):
+                      var layer := MeshInstance3D.new()
+                      layer.mesh = scalp.mesh
+                      layer.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+                      var mat := ShaderMaterial.new()
+                      mat.shader = SHADER
+                      mat.set_shader_parameter("scalp_atlas",atlas)
+                      mat.set_shader_parameter("layer_fraction",float(i)/layer_count)
+                      mat.set_shader_parameter("fur_length",length_m)
+                      mat.set_shader_parameter("density",0.84)
+                      layer.material_override = mat
+                      scalp.add_child(layer)
+                      layer.visible = false
+                      shells.append(layer)
+                  for shell in shells:
+                      shell.visible = true
+                  var locks := find_locks(model)
+                  assert(locks != null,label)
+                  var proxy: AABB = (locks.global_transform.affine_inverse()*scalp.global_transform)*scalp.get_aabb()
+                  var materials: Array[ShaderMaterial] = []
+                  var moving := 0
+                  var fixed := 0
+                  for i in range(locks.mesh.get_surface_count()):
+                      var arrays := locks.mesh.surface_get_arrays(i)
+                      var uv: PackedVector2Array = arrays[Mesh.ARRAY_TEX_UV2]
+                      assert(uv.size()==arrays[Mesh.ARRAY_VERTEX].size(),label+" UV2 missing")
+                      for p in uv:
+                          if p.x>0.0001:
+                              moving+=1
+                          else:
+                              fixed+=1
+                      var old := locks.mesh.surface_get_material(i) as StandardMaterial3D
+                      if old==null or old.albedo_texture==null:
+                          continue
+                      var mat := ShaderMaterial.new()
+                      mat.shader=preload("res://living.gdshader")
+                      mat.set_shader_parameter("atlas",old.albedo_texture)
+                      mat.set_shader_parameter("base_tint",old.albedo_color)
+                      mat.set_shader_parameter("roughness_value",old.roughness)
+                      mat.set_shader_parameter("proxy_center",proxy.get_center())
+                      mat.set_shader_parameter("proxy_radius",proxy.size*Vector3(0.46,0.45,0.46))
+                      if old.normal_texture!=null:
+                          mat.set_shader_parameter("normal_atlas",old.normal_texture)
+                          mat.set_shader_parameter("has_normal",true)
+                      locks.set_surface_override_material(i,mat)
+                      materials.append(mat)
+                  assert(moving>0 and fixed>0 and not materials.is_empty(),label)
+                  var pivot := Node3D.new()
+                  stage.add_child(pivot)
+                  pivot.position=center
+                  model.reparent(pivot,true)
+                  camera.position=center+Vector3(0.85,0.04,1.45)
+                  camera.look_at(center,Vector3.UP)
+                  camera.size*=1.16
+                  var pos := PackedVector3Array()
+                  var vel := PackedVector3Array()
+                  pos.resize(12);vel.resize(12)
+                  var stiffness: float=110.0 if label=="02-modern-quiff" else (68.0 if label=="03-tied-braids" else (48.0 if label=="04-long-flow" else 95.0))
+                  var damping: float=15.0 if label=="02-modern-quiff" else (8.5 if label=="04-long-flow" else 11.0)
+                  var limit: float=0.004 if label=="02-modern-quiff" else (0.012 if label=="03-tied-braids" else (0.018 if label=="04-long-flow" else 0.005))
+                  var previous := Vector3.ZERO
+                  var zero := PackedVector3Array()
+                  zero.resize(12)
+                  var gravity_gain: float=0.55 if label=="04-long-flow" else (0.30 if label=="03-tied-braids" else 0.12)
+                  var peak: float=0.0
+                  for frame in range(96):
+                      for sub in range(5):
+                          var t: float=(frame*5+sub+1)/120.0
+                          var yaw: float=0.68*smoothstep(0.25,0.65,t)-1.08*smoothstep(1.05,1.52,t)+0.40*smoothstep(1.8,2.12,t)
+                          var pitch: float=0.20*smoothstep(0.50,0.95,t)-0.36*smoothstep(1.3,1.75,t)+0.16*smoothstep(2.1,2.45,t)
+                          var roll: float=0.12*sin(t*4.0)*(1.0-smoothstep(2.0,2.45,t))
+                          var angles:=Vector3(pitch,yaw,roll)
+                          var speed: Vector3=(angles-previous)*120.0
+                          previous=angles
+                          pivot.rotation=angles
+                          # Rest hairstyle already includes gravity sag; only tilted gravity adds force.
+                          var gravity_delta: Vector3=pivot.basis.inverse()*Vector3.DOWN-Vector3.DOWN
+                          for g in range(12):
+                              var rate: float=0.85+0.3*float(g)/11.0
+                              var force: Vector3=(Vector3(-speed.y*0.16+speed.z*0.10,-speed.x*0.06,speed.x*0.13+speed.y*0.025*(float(g%3)-1.0))+gravity_delta*gravity_gain)*rate
+                              vel[g]+=(force-stiffness*rate*pos[g]-damping*vel[g])/120.0
+                              pos[g]+=vel[g]/120.0
+                              if pos[g].length()>limit:
+                                  pos[g]=pos[g].limit_length(limit)
+                                  vel[g]*=0.45
+                              peak=maxf(peak,pos[g].length())
+                      for mat in materials:
+                          mat.set_shader_parameter("offsets",pos)
+                      await capture(label+"-motion-%03d.png"%frame)
+                      if frame in [15,34,51]:
+                          for mat in materials:
+                              mat.set_shader_parameter("offsets",zero)
+                          await capture(label+"-fixed-%03d.png"%frame)
+                  var residual: float=0.0
+                  for p in pos:
+                      residual=maxf(residual,p.length())
+                  assert(peak>0.0001 and peak<=limit+0.00001,label)
+                  report[label]={"groups":12,"moving_imported_vertices":moving,"fixed_imported_vertices":fixed,"max_tip_offset_mm":peak*1000.0,"engine":Engine.get_version_info().get("string","unknown"),"final_offset_mm":residual*1000.0,"physics":"yaw pitch roll, rest-relative gravity, approximate ellipsoid penetration guard; no exact mesh collision"}
+                  print("HORIZON_LIVING_HAIR ",label," ",JSON.stringify(report[label]))
+                  pivot.queue_free()
+                  await process_frame
+              var file := FileAccess.open(output.path_join("living-hair-audit.json"),FileAccess.WRITE)
+              assert(file != null)
+              file.store_string(JSON.stringify(report,"  "))
+              file.close()
+              quit()
+          GDSCRIPT
+      - name: Import and render actual Godot comparisons
+        env:
+          LIBGL_ALWAYS_SOFTWARE: "1"
+        run: |
+          export HORIZON_REVIEW="$PWD/review/living-hair-002"
+          set -o pipefail
+          godot --headless --path /tmp/shell-lab --editor --import --quit 2>&1 | tee /tmp/shell-import.txt
+          if grep -E 'SCRIPT ERROR|Parse Error' /tmp/shell-import.txt; then exit 1; fi
+          timeout 480 xvfb-run -a -s "-screen 0 800x800x24" godot --path /tmp/shell-lab --audio-driver Dummy --rendering-method gl_compatibility --script res://compare.gd 2>&1 | tee /tmp/shell-log.txt
+          test -f "$HORIZON_REVIEW/living-hair-audit.json"
+          test "$(find "$HORIZON_REVIEW" -name '*-motion-*.png' | wc -l)" -eq 384
+          test "$(find "$HORIZON_REVIEW" -name '*-fixed-*.png' | wc -l)" -eq 12
+          if grep -E 'SHADER ERROR|SCRIPT ERROR|Parse Error' /tmp/shell-log.txt; then exit 1; fi
+          cp /tmp/godot-version.txt /tmp/shell-lab/source-audit.json /tmp/shell-lab/*.gdshader /tmp/shell-lab/compare.gd "$HORIZON_REVIEW/"
+          python3 -c 'import PIL' || python3 -m pip install --quiet --break-system-packages Pillow
+          python3 - <<'PY'
+          from PIL import Image,ImageChops
+          from pathlib import Path
+          import os,json
+          p=Path(os.environ['HORIZON_REVIEW'])
+          audit=json.loads((p/'living-hair-audit.json').read_text())
+          for label in audit:
+              files=sorted(p.glob(label+'-motion-*.png'))
+              assert len(files)==96
+              frames=[Image.open(q).convert('RGB').resize((480,480)) for q in files]
+              frames[0].save(p/(label+'-living.gif'),save_all=True,append_images=frames[1:],duration=42,loop=0)
+              diffs=[]
+              for q in sorted(p.glob(label+'-fixed-*.png')):
+                  a=Image.open(q).convert('RGB')
+                  b=Image.open(p/q.name.replace('-fixed-','-motion-')).convert('RGB')
+                  diffs.append(ImageChops.difference(a,b).getbbox() is not None)
+              assert len(diffs)==3 and any(diffs),(label,'no visible motion difference')
+              audit[label]['different_render_pairs']=sum(diffs)
+          (p/'living-hair-audit.json').write_text(json.dumps(audit,indent=2))
+          PY
+          # Standalone preview: no production game changes.
+          cd /tmp/shell-lab
+          zip -q "$HORIZON_REVIEW/horizon-living-hair-002.zip" project.godot compare.gd *.gdshader *.glb
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: horizon-living-hair-002-godot48-review
+          path: review/living-hair-002/
+          if-no-files-found: warn
+          retention-days: 7
