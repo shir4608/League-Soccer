@@ -1,0 +1,212 @@
+name: Horizon Character Art Studio 001 - Material Study
+on:
+  push:
+    branches: [horizon-blender-lab]
+    paths: ['.github/workflows/horizon-character-art.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+jobs:
+  mpfb:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install official Blender 4.2 LTS
+        run: |
+          mkdir -p review
+          archive=blender-4.2.3-linux-x64.tar.xz
+          downloaded=0
+          for base in https://mirror.blender.org/release/Blender4.2 https://download.blender.org/release/Blender4.2 https://ftp.blender.org/release/Blender4.2 https://mirror.nju.edu.cn/blender/blender-release/Blender4.2; do
+            echo "Trying Blender source: $base"
+            rm -f /tmp/blender.tar.xz
+            if curl -fL --retry 1 --connect-timeout 20 --max-time 240 "$base/$archive" -o /tmp/blender.tar.xz && test "$(stat -c%s /tmp/blender.tar.xz)" = 351870156 && xz -t /tmp/blender.tar.xz; then
+              downloaded=1
+              break
+            fi
+          done
+          test "$downloaded" = 1 || { echo "::error::All Blender download sources failed"; exit 1; }
+          tar -xf /tmp/blender.tar.xz -C /tmp
+          echo "/tmp/blender-4.2.3-linux-x64" >> "$GITHUB_PATH"
+      - name: Retrieve verified Fusion candidates
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir -p /tmp/fusion review/character-art-001
+          gh run download 49248395123 --repo "$GITHUB_REPOSITORY" --name horizon-identity-fusion-001-review --dir /tmp/fusion
+          test -n "$(find /tmp/fusion -name 'horizon-identity-fusion-001.blend' -print -quit)"
+      - name: Render controlled material comparisons
+        run: |
+          cat > /tmp/art.py <<'PY'
+          import bpy,json,math
+          import numpy as np
+          from mathutils import Vector
+          from pathlib import Path
+          out=Path.cwd()/'review/character-art-001'
+          audit=json.loads(next(Path('/tmp/fusion').rglob('fusion-audit.json')).read_text())
+          candidates={p['id']:p for p in audit['candidates']}
+          scene=bpy.context.scene;cam=scene.camera
+          head=bpy.data.objects['HorizonFace']
+          eyes=[bpy.data.objects['HorizonEye_'+s] for s in ('l','r')]
+          actors=[o for o in scene.objects if o.type=='MESH' and o.data.shape_keys and o.data.shape_keys.key_blocks.get('fusion-F003')]
+          grooms=[o for o in actors if o.name.startswith('HorizonHair') or '_Hair' in o.name]
+          brows=[o for o in scene.objects if o.type=='MESH' and '-fusion_Brows' in o.name]
+          assert len(brows)==24 and head in actors and all(o in actors for o in eyes)
+          original={o.name:list(o.data.materials) for o in [head]+eyes+brows}
+          def pbr(m):return next(n for n in m.node_tree.nodes if n.type=='BSDF_PRINCIPLED')
+          def scalar(b,k,v):
+              if k not in b.inputs:return
+              for lk in list(b.inputs[k].links):b.id_data.links.remove(lk)
+              b.inputs[k].default_value=v
+          def node(nt,kind):return nt.nodes.new(kind)
+          def connect(nt,a,b):nt.links.new(a,b)
+          def noise(nt,co,scale):
+              n=node(nt,'ShaderNodeTexNoise');n.inputs['Scale'].default_value=scale;n.inputs['Detail'].default_value=2.
+              connect(nt,co,n.inputs['Vector']);return n.outputs['Fac']
+          def ramp(nt,sock,lo,hi):
+              n=node(nt,'ShaderNodeValToRGB')
+              n.color_ramp.elements[0].color=(*lo,1)
+              n.color_ramp.elements[1].color=(*hi,1)
+              connect(nt,sock,n.inputs['Fac']);return n.outputs['Color']
+          def mathn(nt,op,a,b=None):
+              n=node(nt,'ShaderNodeMath');n.operation=op
+              for i,v in enumerate((a,b)):
+                  if v is None:continue
+                  if isinstance(v,bpy.types.NodeSocket):connect(nt,v,n.inputs[i])
+                  else:n.inputs[i].default_value=v
+              return n.outputs[0]
+          def mul(nt,a,b,factor):
+              n=node(nt,'ShaderNodeMixRGB');n.blend_type='MULTIPLY';n.inputs[0].default_value=factor
+              connect(nt,a,n.inputs[1])
+              if isinstance(b,bpy.types.NodeSocket):connect(nt,b,n.inputs[2])
+              else:n.inputs[2].default_value=b
+              return n.outputs[0]
+          def copy(m,name):
+              n=m.copy();n.name=name;n.use_fake_user=True;return n
+          def assign(o,mats):
+              assert len(mats)==len(o.data.materials)
+              for i,m in enumerate(mats):o.data.materials[i]=m
+          def activate(p):
+              for o in actors:
+                  for k in list(o.data.shape_keys.key_blocks)[1:]:k.value=float(k.name==p['baked_key'])
+              name=p['hair']
+              hair=[o for o in grooms if o.name.startswith(name+'_Hair') or o.name=='HorizonHair_'+name]
+              assert len(hair)==1,(name,[o.name for o in grooms])
+              brow=next(o for o in brows if o.name.startswith('%02d-fusion_Brows'%int(p['id'][1:])))
+              for o in grooms+brows:
+                  visible=o==hair[0] or o==brow
+                  o.hide_render=not visible;o.hide_set(not visible)
+              bpy.context.view_layer.update()
+              return hair[0],brow
+          def coords(o):
+              dg=bpy.context.evaluated_depsgraph_get()
+              return np.array([tuple(v.co) for v in o.evaluated_get(dg).data.vertices])
+          def tone(m,p):
+              b=pbr(m);t=b.inputs['Base Color'].links[0].from_node
+              blend=t.inputs[1].links[0].from_node
+              assert t.type=='MIX_RGB' and blend.type=='MIX_RGB'
+              blend.inputs[0].default_value=p['skin_mix']
+              u=p['undertone'];t.inputs[2].default_value=(.88+.06*u,.84,.82-.06*u,1)
+          # Local lip mask uses the native lip morph supports; never moves geometry.
+          keys=head.data.shape_keys.key_blocks
+          basis=np.array([tuple(v.co) for v in keys[0].data])
+          support=np.zeros(len(basis))
+          for k in list(keys)[1:]:
+              if any(x in k.name.lower() for x in ('upperlip','lowerlip','cupidsbow')):
+                  support=np.maximum(support,np.linalg.norm(np.array([tuple(v.co) for v in k.data])-basis,axis=1))
+          lip=bool(support.max()>1e-6)
+          if lip:
+              w=np.clip((support/support.max()-.28)/.44,0,1)
+              attr=head.data.attributes.new('ArtLipMask','FLOAT','POINT')
+              attr.data.foreach_set('value',(w*w*(3-2*w)).astype(np.float32))
+          def skin_art(src,ident):
+              m=copy(src,ident+'_ArtSkin');nt=m.node_tree;b=pbr(m)
+              co=node(nt,'ShaderNodeTexCoord').outputs['Object']
+              fine=noise(nt,co,1500.);broad=noise(nt,co,48.)
+              base=b.inputs['Base Color'].links[0].from_socket
+              color=mul(nt,base,ramp(nt,broad,(.87,.82,.79),(1.06,1.04,1.02)),.34)
+              if lip:
+                  a=node(nt,'ShaderNodeAttribute');a.attribute_name='ArtLipMask'
+                  n=node(nt,'ShaderNodeMixRGB')
+                  connect(nt,a.outputs['Fac'],n.inputs[0]);connect(nt,color,n.inputs[1])
+                  connect(nt,mul(nt,color,(.98,.86,.84,1),1.),n.inputs[2]);color=n.outputs[0]
+              connect(nt,color,b.inputs['Base Color'])
+              connect(nt,ramp(nt,fine,(.46,.46,.46),(.72,.72,.72)),b.inputs['Roughness'])
+              bump=node(nt,'ShaderNodeBump');bump.inputs['Strength'].default_value=.20
+              bump.inputs['Distance'].default_value=.00016
+              connect(nt,fine,bump.inputs['Height'])
+              if b.inputs['Normal'].is_linked:connect(nt,b.inputs['Normal'].links[0].from_socket,bump.inputs['Normal'])
+              connect(nt,bump.outputs['Normal'],b.inputs['Normal'])
+              for k,v in [('Specular IOR Level',.23),('Metallic',0.),('Coat Weight',0.),('Subsurface Weight',.045),('Subsurface Scale',.006)]:scalar(b,k,v)
+              return m
+          def eye_art(src,i,ident):
+              m=copy(src,ident+'_ArtEye_'+str(i));nt=m.node_tree;b=pbr(m)
+              scalar(b,'Roughness',.46 if i==0 else .39)
+              scalar(b,'Specular IOR Level',.21 if i==0 else .26)
+              scalar(b,'Coat Weight',0.)
+              co=node(nt,'ShaderNodeTexCoord').outputs['Generated']
+              if i==0:
+                  connect(nt,ramp(nt,noise(nt,co,7.),(.55,.49,.44),(.79,.76,.72)),b.inputs['Base Color'])
+              elif i==2:
+                  sep=node(nt,'ShaderNodeSeparateXYZ');connect(nt,co,sep.inputs[0])
+                  x=mathn(nt,'SUBTRACT',sep.outputs['X'],.5);z=mathn(nt,'SUBTRACT',sep.outputs['Z'],.5)
+                  a=mathn(nt,'ARCTAN2',z,x)
+                  f=mathn(nt,'SINE',mathn(nt,'ADD',mathn(nt,'MULTIPLY',a,62.),mathn(nt,'MULTIPLY',noise(nt,co,26.),7.)))
+                  f=mathn(nt,'ADD',mathn(nt,'MULTIPLY',f,.5),.5)
+                  # Keep brown iris identity; detail is the isolated comparison.
+                  connect(nt,ramp(nt,f,(.035,.020,.009),(.19,.105,.038)),b.inputs['Base Color'])
+              return m
+          def brow_art(src,ident):
+              m=copy(src,ident+'_ArtBrow');nt=m.node_tree;b=pbr(m)
+              base=b.inputs['Base Color'].links[0].from_socket
+              connect(nt,mul(nt,base,(.78,.75,.70,1),.6),b.inputs['Base Color'])
+              scalar(b,'Roughness',.90);scalar(b,'Specular IOR Level',.09)
+              return m
+          scene.render.resolution_x=768;scene.render.resolution_y=768
+          scene.render.resolution_percentage=100
+          scene.cycles.samples=32;scene.cycles.use_denoising=True
+          scene.render.image_settings.file_format='PNG'
+          cam.data.type='ORTHO'
+          def render(label,deg,target,scale):
+              a=math.radians(deg);cam.data.ortho_scale=scale
+              cam.location=target+Vector((math.sin(a),-math.cos(a),.025))*2.5
+              cam.rotation_euler=(target-cam.location).to_track_quat('-Z','Y').to_euler()
+              scene.render.filepath=str(out/(label+'-'+str(deg)+'.png'))
+              bpy.ops.render.render(write_still=True)
+          reports={}
+          for ident in ('F003','F010','F016','F024'):
+              p=candidates[ident];hair,brow=activate(p)
+              for o in [head]+eyes+[brow]:assign(o,original[o.name])
+              tone(head.data.materials[0],p)
+              visible=[head]+eyes+[hair,brow]
+              geom={o.name:coords(o) for o in visible}
+              world=np.array([tuple(head.matrix_world@Vector(v)) for v in geom[head.name]])
+              lo=world.min(axis=0);hi=world.max(axis=0)
+              target=Vector((lo+hi)*.5)+Vector((0,0,.025))
+              scale=max(.32,float(hi[2]-lo[2])*1.35)
+              for deg in (0,40):render(ident+'-before',deg,target,scale)
+              head.data.materials[0]=skin_art(head.data.materials[0],ident)
+              for eye in eyes:assign(eye,[eye_art(m,i,ident+'-'+eye.name) for i,m in enumerate(original[eye.name])])
+              assign(brow,[brow_art(m,ident) for m in original[brow.name]])
+              bpy.context.view_layer.update()
+              drift=max(float(np.linalg.norm(coords(o)-geom[o.name],axis=1).max()) for o in visible)
+              assert drift<1e-7,(ident,drift)
+              for deg in (0,40):render(ident+'-after',deg,target,scale)
+              render(ident+'-detail',0,target+Vector((0,0,.035)),scale*.66)
+              reports[ident]={'geometry_drift_m':drift,'lip_mask':lip,'iris_fibers':True,'renders':5,'hair':p['hair']}
+              print('HORIZON_CHARACTER_ART',ident,json.dumps(reports[ident]),flush=True)
+          (out/'art-audit.json').write_text(json.dumps({'candidates':reports,'scope':'Blender procedural material comparison; no new face shapes or animations. Godot texture baking and runtime tests pending.'},indent=2))
+          bpy.ops.file.pack_all()
+          bpy.ops.wm.save_as_mainfile(filepath=str(out/'horizon-character-art-001.blend'))
+          PY
+          python3 -m py_compile /tmp/art.py
+          blender --background "$(find /tmp/fusion -name 'horizon-identity-fusion-001.blend' -print -quit)" --python-exit-code 1 --python /tmp/art.py
+          test "$(find review/character-art-001 -name '*.png' | wc -l)" -eq 20
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: horizon-character-art-001-review
+          path: review/character-art-001/
+          if-no-files-found: warn
+          retention-days: 7
