@@ -1,4 +1,4 @@
-name: Horizon Character Art Studio - groom and skin studies
+name: Horizon Character Art Polish - Athlete 001
 on:
   push:
     branches: [horizon-blender-lab]
@@ -591,40 +591,127 @@ jobs:
            'license':'CC0 system assets','preview_only':'procedural pore bump; bake or replace before Godot export'}
           (out/'groom-material-review.json').write_text(json.dumps(look_report,indent=2))
           print('HORIZON_GROOM_LIBRARY',json.dumps(look_report))
+          # Character Art Polish 001: one athlete, one groom, one skin, three focused sculpts.
+          # Keep the original geometry and every editable facial shape.
+          study_dir=out/'art-polish';study_dir.mkdir(exist_ok=True)
           scene.cycles.use_denoising=True
           scene.cycles.samples=48
+          scene.render.resolution_x=900
+          scene.render.resolution_y=900
+          looks['polish']=('short03','young_caucasian_male2')
+          select_look('polish')
+          base_recipe=dict(recipes['01-wonderkid'])
+          def render_angle(name,deg):
+              a=math.radians(deg)
+              cam.location=target+Vector((math.sin(a),-math.cos(a),.025))*height*2
+              aim(cam,target)
+              scene.render.filepath=str(study_dir/f'{name}-{deg}.png')
+              bpy.ops.render.render(write_still=True)
+          # Fix framing for a portrait; keep it identical for before/after.
+          cam.data.ortho_scale=height*.195
+          target=Vector((target.x,target.y,hi.z-height*.064))
           scene.view_settings.exposure=-.45
           scene.world.node_tree.nodes['Background'].inputs[1].default_value=.18
           for light in bpy.data.lights: light.energy*=.70
-          scene.render.resolution_x=800
-          scene.render.resolution_y=800
-          study_dir=out/'sculpt-studies';study_dir.mkdir(exist_ok=True)
-          positions={}
-          for label,recipe in recipes.items():
+          apply_recipe(base_recipe)
+          render_angle('00-before',0)
+          # Duplicate material before editing: the established skin library remains available.
+          def principal(mat):
+              return next(n for n in mat.node_tree.nodes if n.type=='BSDF_PRINCIPLED')
+          def scalar(node,name,value):
+              if name not in node.inputs: return
+              sock=node.inputs[name]
+              for link in list(sock.links): node.id_data.links.remove(link)
+              sock.default_value=value
+          def tint_texture(mat,color):
+              b=principal(mat);nt=mat.node_tree;sock=b.inputs['Base Color']
+              if sock.is_linked:
+                  src=sock.links[0].from_socket
+                  for link in list(sock.links): nt.links.remove(link)
+                  mix=nt.nodes.new('ShaderNodeMixRGB')
+                  mix.blend_type='MULTIPLY';mix.inputs[0].default_value=1
+                  mix.inputs[2].default_value=(*color,1)
+                  nt.links.new(src,mix.inputs[1]);nt.links.new(mix.outputs[0],sock)
+              else:
+                  old=tuple(sock.default_value)
+                  sock.default_value=tuple(old[i]*color[i] for i in range(3))+(1,)
+          skin=skin_library['young_caucasian_male2'].copy()
+          skin.name='Horizon_AthleteSkin_Polish001'
+          skin.use_fake_user=True
+          head.data.materials[0]=skin
+          b=principal(skin)
+          # Skin is solid, not a hair card: prevent accidental alpha transmission.
+          scalar(b,'Alpha',1.0)
+          scalar(b,'Roughness',.56)
+          scalar(b,'Metallic',0.0)
+          scalar(b,'Specular IOR Level',.25)
+          scalar(b,'Subsurface Weight',.035)
+          tint_texture(skin,(.79,.70,.63))
+          # Groom retains original coverage/alpha map. Reduce gray specular and tint
+          # the existing diffuse texture rather than painting over the strand pattern.
+          groom=hair_library['short03']
+          groom_materials=[]
+          for i,old in enumerate(list(groom.data.materials)):
+              if old is None or not old.use_nodes: continue
+              m=old.copy();m.name='Horizon_AthleteHair_Polish001_'+str(i)
+              groom.data.materials[i]=m;groom_materials.append(m.name)
+              b=principal(m)
+              scalar(b,'Roughness',.84)
+              scalar(b,'Metallic',0.0)
+              scalar(b,'Specular IOR Level',.14)
+              scalar(b,'Coat Weight',0.0)
+              tint_texture(m,(.35,.25,.18))
+          # More believable, less washed-out eyes; same eyes and identity morphs.
+          for m,color,rough in zip(eye_mats,
+              [(.61,.56,.51,1),(.022,.013,.008,1),(.075,.037,.014,1),(.004,.003,.002,1)],
+              [.32,.27,.25,.24]):
+              b=principal(m);b.inputs['Base Color'].default_value=color
+              scalar(b,'Roughness',rough)
+              scalar(b,'Specular IOR Level',.36)
+          # Portrait lighting: asymmetric soft key, weak fill, controlled edge light.
+          lights=[o for o in scene.objects if o.type=='LIGHT']
+          assert len(lights)==3,len(lights)
+          for o,(offset,power,size) in zip(lights,
+           [((-.46,-.62,.40),26,.31),((.55,-.48,.14),7,.38),((.30,.45,.50),18,.24)]):
+              o.location=target+Vector(offset)*height;aim(o,target)
+              o.data.energy=power*height**2;o.data.size=size*height
+          scene.world.node_tree.nodes['Background'].inputs[1].default_value=.12
+          scene.view_settings.exposure=-.25
+          # Compare related anatomy, not different hairstyles or textures.
+          athlete={'head-scale-horiz':-.06,'head-scale-vert':-.05,'head-scale-depth':.10,
+           'chin-width':.24,'chin-height':.06,'chin-bones':.38,'chin-cleft':.13,
+           'cheek-bones':.48,'cheek-volume':-.18,'cheek-inner':-.13,
+           'eye-scale':-.10,'eye-height1':-.24,'eye-height2':.10,'eye-trans':.10,
+           'brow-height':-.22,'brow-angle':-.18,'brow-depth':.20,
+           'nose-scale-depth':.21,'nose-scale-horiz':-.10,'nose-point-width':.24,
+           'nose-nostrils-width':.16,'mouth-cupidsbow-width':.22,
+           'mouth-lowerlip-height':-.10,'mouth-lowerlip-volume':-.12,'mouth-lowerlip-width':.15,
+           'jaw-asym-1':.08,'asym-nose-1':-.12,'asym-mouth-1':.06}
+          variants={
+           '01-material-only':base_recipe,
+           '02-athlete':athlete,
+           '03-athlete-angular':dict(athlete,**{'head-scale-horiz':-.19,'chin-width':.05,
+           'chin-height':.22,'cheek-bones':.62,'cheek-volume':-.32,'nose-scale-depth':.38,
+           'nose-point-width':.05,'nose-nostrils-width':-.10,'brow-angle':-.32,
+           'mouth-lowerlip-volume':-.23,'asym-nose-1':-.20})
+          }
+          results={}
+          for label,recipe in variants.items():
               weights=apply_recipe(recipe)
-              select_look(label)
-              ev=head.evaluated_get(bpy.context.evaluated_depsgraph_get())
-              positions[label]=[v.co.copy() for v in ev.data.vertices]
               results[label]={'controls':recipe,'weights':weights}
-              for deg in (0,40,90):
-                  a=math.radians(deg)
-                  cam.location=target+Vector((math.sin(a),-math.cos(a),.03))*height*2
-                  aim(cam,target)
-                  scene.render.filepath=str(study_dir/f'{label}-{deg}.png')
-                  bpy.ops.render.render(write_still=True)
-          distances={}
-          for a,b in combinations(recipes,2):
-              d=[(p-q).length for p,q in zip(positions[a],positions[b])]
-              distances[a+' vs '+b]={'rms_mm':round(1000*math.sqrt(sum(x*x for x in d)/len(d)),2),'max_mm':round(1000*max(d),2)}
-          assert all(d['max_mm']>2 for d in distances.values()),'Insufficient geometric variation'
-          audit={'macro_gender':1.0,'macro_age':.5,'macro_weights':macro_weights,'recipes':results,
-                 'pairwise_displacement':distances,'note':'Local mesh displacement, assumed meter units; visual approval required.'}
-          (out/'sculpt-studies.json').write_text(json.dumps(audit,indent=2))
-          print('HORIZON_SCULPT_STUDIES',json.dumps(audit))
-          apply_recipe(recipes['02-powerhouse'])
-          select_look('02-powerhouse')
+              for deg in (0,40,90): render_angle(label,deg)
+          apply_recipe(athlete)
+          a=math.radians(40);cam.location=target+Vector((math.sin(a),-math.cos(a),.025))*height*2;aim(cam,target)
+          audit={'focus':'Athlete 001','same_groom':'short03','same_skin':'young_caucasian_male2',
+           'baseline':'01-wonderkid prior sculpt','groom_materials':groom_materials,
+           'skin_material':skin.name,'recipes':results,
+           'material_settings':{'skin_roughness':.56,'skin_specular':.25,'skin_tint':[.79,.70,.63],
+           'hair_roughness':.84,'hair_specular':.14,'hair_tint':[.35,.25,.18]},
+           'scope':'Blender visual studies only; procedural tint and bump not yet baked for Godot; existing rig unchanged.'}
+          (out/'art-polish.json').write_text(json.dumps(audit,indent=2))
+          print('HORIZON_ART_POLISH',json.dumps(audit))
           bpy.ops.file.pack_all()
-          bpy.ops.wm.save_as_mainfile(filepath=str(out/'horizon-sculpt-studio.blend'))
+          bpy.ops.wm.save_as_mainfile(filepath=str(out/'horizon-athlete-polish.blend'))
           PY
           blender --background --python-exit-code 1 --python /tmp/mpfb_test.py
       - uses: actions/upload-artifact@v4
