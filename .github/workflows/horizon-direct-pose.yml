@@ -1,7 +1,7 @@
-name: Horizon Direct Pose Engine 1.0.43
+name: Horizon High Frequency Motion 1.0.53
 on:
   push:
-    branches: [horizon-pose-sync-42]
+    branches: [horizon-motion-sync-52]
     paths: ['.github/workflows/horizon-direct-pose.yml']
   workflow_dispatch:
 permissions:
@@ -104,8 +104,92 @@ jobs:
           }
           
           '''+s[end:]
+          # Optional cadence control. Original mode preserves the 50 ms gates and JSON.
+          replace("#include <random>", "#include <random>\n#include <atomic>\n#include <fstream>")
+          replace("std::string bridgePoseLatest;", """std::string bridgePoseLatest;
+          std::atomic<int> bridgeHz{0};
+          std::atomic<long long> bridgeFrameUs{0}, bridgePoseUs{0};
+          bool bridgeDue(unsigned long now,unsigned long last,int hz) {
+            if(now<last) return true;
+            if(!hz) return now-last>=50;
+            return (static_cast<unsigned long long>(now)*hz/1000)!=(static_cast<unsigned long long>(last)*hz/1000);
+          }
+          void bridgeReadMode() {
+            using Clock=std::chrono::steady_clock;
+            static Clock::time_point next{};
+            const auto now=Clock::now();
+            if(now<next) return;
+            next=now+std::chrono::milliseconds(250);
+            const char* dir=std::getenv("SOCCERHYPE_TRACE_DIR");
+            int hz=0;
+            if(dir) {
+              std::ifstream file(std::string(dir)+"/horizon_motion_hz.txt");
+              if(!(file>>hz)) hz=0;
+            }
+            if(hz!=30 && hz!=60 && hz!=100) hz=0;
+            bridgeHz.store(hz);
+          }
+          struct BridgeTiming {
+            std::atomic<long long>& output;
+            std::chrono::steady_clock::time_point start=std::chrono::steady_clock::now();
+            explicit BridgeTiming(std::atomic<long long>& o):output(o){}
+            ~BridgeTiming(){output.store(std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now()-start).count());}
+          };
+          std::string bridgeBase64(const std::vector<std::uint8_t>& bytes) {
+            static const char* alphabet="ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+            std::string out;
+            out.reserve((bytes.size()+2)/3*4);
+            for(std::size_t i=0;i<bytes.size();i+=3) {
+              unsigned n=static_cast<unsigned>(bytes[i])<<16;
+              if(i+1<bytes.size()) n|=static_cast<unsigned>(bytes[i+1])<<8;
+              if(i+2<bytes.size()) n|=bytes[i+2];
+              out+=alphabet[(n>>18)&63];out+=alphabet[(n>>12)&63];
+              out+=i+1<bytes.size()?alphabet[(n>>6)&63]:'=';
+              out+=i+2<bytes.size()?alphabet[n&63]:'=';
+            }
+            return out;
+          }""")
+          replace("  if (bridgeSequence && t<bridgeLast_ms+50) return;", """  bridgeReadMode();
+            if (bridgeSequence && !bridgeDue(t,bridgeLast_ms,bridgeHz.load())) return;
+            BridgeTiming frameTiming(bridgeFrameUs);""")
+          replace("  if (bridgePoseSent && stamp>=bridgePoseLast_ms && stamp-bridgePoseLast_ms<50) return;", """  const int hz=bridgeHz.load();
+            if (bridgePoseSent && !bridgeDue(stamp,bridgePoseLast_ms,hz)) return;
+            BridgeTiming poseTiming(bridgePoseUs);""")
+          replace('    o << ",\\"pose_v\\":1,\\"pose_ms\\":" << stamp << ",\\"pose_rows\\":[";', '''    std::vector<std::uint8_t> binary;
+              binary.reserve(22*193);
+              auto write=[&](std::int32_t v,int bytes) {
+                const auto u=static_cast<std::uint32_t>(v);
+                for(int k=0;k<bytes;++k) binary.push_back(static_cast<std::uint8_t>(u>>(8*k)));
+              };
+              if(hz) o << ",\\"pose_v\\":2,\\"pose_ms\\":" << stamp << ",\\"pose_b64\\":\\"";
+              else o << ",\\"pose_v\\":1,\\"pose_ms\\":" << stamp << ",\\"pose_rows\\":[";''')
+          replace('        if(count) o << \',\';\n        o << \'[\' << team << \',\' << player->GetID();', '''        if(hz) {
+                    write(team,1);write(player->GetID(),4);
+                    for(std::size_t i=0;i<names.size();++i) {
+                      for(int k=0;k<3;++k) {
+                        const auto mm=std::lround(positions[i].coords[k]*1000.0f);
+                        if(i && (mm<-32768 || mm>32767)) return;
+                        write(static_cast<std::int32_t>(mm),i?2:4);
+                      }
+                      for(int k=0;k<4;++k)
+                        write(static_cast<std::int32_t>(std::lround(std::max(-1.0f,std::min(1.0f,static_cast<float>(rotations[i].elements[k])))*32767.0f)),2);
+                    }
+                    ++count;continue;
+                  }
+                  if(count) o << ',';
+                  o << '[' << team << ',' << player->GetID();''')
+          replace("    if(count!=22) return;\n    o << ']';", """    if(count!=22) return;
+              if(hz) o << bridgeBase64(binary) << '"';
+              else o << ']';""")
+          replace("  const int n=static_cast<int>(combined.size());", '''  if (!combined.empty() && combined.back()=='}') {
+              combined.pop_back();
+              combined += ",\\"hz_mode\\":"+std::to_string(bridgeHz.load())+
+                ",\\"hz_frame_us\\":"+std::to_string(bridgeFrameUs.load())+
+                ",\\"hz_pose_us\\":"+std::to_string(bridgePoseUs.load())+"}";
+            }
+            const int n=static_cast<int>(combined.size());''')
           p.write_text(s)
-          print("Direct memory pose v1 enabled. Existing native ABI preserved.")
+          print("Opt-in variable cadence / compact pose v2; original mode and snapshot ABI retained.")
           PY
       - name: Configure Android toolchain
         run: |
@@ -226,7 +310,7 @@ jobs:
           path: tested-probe
           github-token: ${{ github.token }}
           run-id: 49088044978
-      - name: Build source patch for 1.0.42
+      - name: Build optional native upgrade for 1.0.52
         run: |
           python3 - <<'PY'
           import json,hashlib
@@ -242,16 +326,16 @@ jobs:
               assert data.count(old)==1 and len(new)<=len(old),(old,data.count(old))
               return data.replace(old,new.ljust(len(old),b'\0'),1)
           files={
-            'bin/libhz43.so':rename(one('new-core','libmain.so'),b'libmain.so',b'libhz43.so'),
-            'bin/libembedded_probe_h43.so':rename(one('tested-probe','libembedded_probe.so'),b'libfootball_core.so',b'libhz43.so'),
-            'bin/probe.gdextension':b'[configuration]\nentry_symbol = "embedded_probe_init"\ncompatibility_minimum = "4.3"\nreloadable = false\n[libraries]\nandroid.arm64 = "res://bin/libembedded_probe_h43.so"\n[dependencies]\nandroid.arm64 = { "res://bin/libhz43.so": "" }\n',
-            'README_1.0.43.txt':b'Horizon Native Pose Engine. Requires 1.0.42. Restart Android Godot completely after installation. Native pose v1 shares the existing snapshot ABI. Verify Pose 22/22 in GROUND; otherwise COPY REPORT. Android runtime not yet verified. Original gameplay and AI unchanged.\n'
+            'bin/libhz53.so':rename(one('new-core','libmain.so'),b'libmain.so',b'libhz53.so'),
+            'bin/libembedded_probe_h53.so':rename(one('tested-probe','libembedded_probe.so'),b'libfootball_core.so',b'libhz53.so'),
+            'bin/probe.gdextension':b'[configuration]\nentry_symbol = "embedded_probe_init"\ncompatibility_minimum = "4.3"\nreloadable = false\n[libraries]\nandroid.arm64 = "res://bin/libembedded_probe_h53.so"\n[dependencies]\nandroid.arm64 = { "res://bin/libhz53.so": "" }\n',
+            'README_1.0.53.txt':b'Horizon High Frequency Native. Requires 1.0.52 client. Restart Android Godot completely. Original mode is the default; select 30/60/100 in Motion Sync. Original 1.0.43 binaries retained. Runtime not yet verified.\n'
           }
-          for key in ('bin/libhz43.so','bin/libembedded_probe_h43.so'):
+          for key in ('bin/libhz53.so','bin/libembedded_probe_h53.so'):
               Path(key).parent.mkdir(exist_ok=True)
               Path(key).write_bytes(files[key])
-          manifest={'format':'horizon-source-patch-1','project':'horizon','base_version':'1.0.42','target_version':'1.0.43','files':{k:hashlib.sha256(v).hexdigest() for k,v in files.items()},'delete':['bin/libhz39.so','bin/libembedded_probe_h39.so']}
-          name='Horizon-1.0.43-Native-Pose-Engine-Patch.zip'
+          manifest={'format':'horizon-source-patch-1','project':'horizon','base_version':'1.0.52','target_version':'1.0.53','files':{k:hashlib.sha256(v).hexdigest() for k,v in files.items()},'delete':[]}
+          name='Horizon-1.0.53-High-Frequency-Native-Patch.zip'
           with ZipFile(name,'w',ZIP_DEFLATED,compresslevel=6) as z:
               z.writestr('manifest.json',json.dumps(manifest,indent=2))
               for k,v in files.items(): z.writestr('payload/'+k,v)
@@ -259,12 +343,12 @@ jobs:
               assert z.testzip() is None
               assert all(hashlib.sha256(z.read('payload/'+k)).hexdigest()==v for k,v in manifest['files'].items())
           PY
-          readelf -h bin/libhz43.so | grep AArch64
-          readelf -d bin/libhz43.so | grep 'Library soname: \[libhz43.so\]'
-          readelf -h bin/libembedded_probe_h43.so | grep AArch64
-          readelf -Ws bin/libhz43.so | grep soccerhype_snapshot
+          readelf -h bin/libhz53.so | grep AArch64
+          readelf -d bin/libhz53.so | grep 'Library soname: \[libhz53.so\]'
+          readelf -h bin/libembedded_probe_h53.so | grep AArch64
+          readelf -Ws bin/libhz53.so | grep soccerhype_snapshot
       - uses: actions/upload-artifact@v4
         with:
-          name: Horizon-1.0.43-Native-Pose-Engine-Patch
-          path: Horizon-1.0.43-Native-Pose-Engine-Patch.zip
+          name: Horizon-1.0.53-High-Frequency-Native-Patch
+          path: Horizon-1.0.53-High-Frequency-Native-Patch.zip
           if-no-files-found: error
