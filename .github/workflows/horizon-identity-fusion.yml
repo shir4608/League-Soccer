@@ -1,0 +1,482 @@
+name: Horizon Identity Fusion 001 - Architecture and Features
+on:
+  push:
+    branches: [horizon-blender-lab]
+    paths: ['.github/workflows/horizon-identity-fusion.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  mpfb:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 100
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install official Blender 4.2 LTS
+        run: |
+          mkdir -p review
+          archive=blender-4.2.3-linux-x64.tar.xz
+          downloaded=0
+          for base in https://mirror.blender.org/release/Blender4.2 https://download.blender.org/release/Blender4.2 https://ftp.blender.org/release/Blender4.2 https://mirror.nju.edu.cn/blender/blender-release/Blender4.2; do
+            echo "Trying Blender source: $base"
+            rm -f /tmp/blender.tar.xz
+            if curl -fL --retry 1 --connect-timeout 20 --max-time 240 "$base/$archive" -o /tmp/blender.tar.xz && test "$(stat -c%s /tmp/blender.tar.xz)" = 351870156 && xz -t /tmp/blender.tar.xz; then
+              downloaded=1
+              break
+            fi
+          done
+          test "$downloaded" = 1 || { echo "::error::All Blender download sources failed"; exit 1; }
+          tar -xf /tmp/blender.tar.xz -C /tmp
+          echo "/tmp/blender-4.2.3-linux-x64" >> "$GITHUB_PATH"
+      - name: Install MPFB from Blender Extensions
+        run: |
+          blender --version
+          blender --background --online-mode --command extension sync
+          blender --background --online-mode --command extension install --enable mpfb
+      - name: Download official MakeHuman CC0 system assets
+        run: |
+          mkdir -p /tmp/mh-system
+          curl -fL --retry 2 --connect-timeout 20 --max-time 240 https://files.makehumancommunity.org/asset_packs/makehuman_system_assets/makehuman_system_assets_cc0.zip -o /tmp/mh-system.zip
+          unzip -q /tmp/mh-system.zip -d /tmp/mh-system
+      - name: Assemble and run the combined studio
+        run: |
+          python3 - <<'COMPOSE'
+          from pathlib import Path
+          import textwrap
+          path=Path('.github/workflows/horizon-face-generator.yml')
+          source=path.read_text().split("cat > /tmp/mpfb_test.py <<'PY'\n",1)[1].split('\n          PY\n',1)[0]
+          base=textwrap.dedent(source).split('# Face Generator 002:',1)[0]
+          assert 'def scalp(d):' in base
+          Path('/tmp/mpfb_test.py').write_text(base+'\n')
+          COMPOSE
+          cat >> /tmp/mpfb_test.py <<'IDENTITY'
+          # Reuse the exact tested source sections from the checked-out repository.
+          import textwrap
+          def lab(name):
+              s=(Path.cwd()/'.github/workflows'/(name+'.yml')).read_text()
+              return textwrap.dedent(s.split("cat > /tmp/mpfb_test.py <<'PY'\n",1)[1].split('\n          PY\n',1)[0])
+          def section(name,start,end):
+              s=lab(name)
+              a=s.index(start);b=s.index(end,a+len(start))
+              chunk=s[a:b]
+              exec(compile(chunk,name+':'+start,'exec'),globals())
+          F='horizon-face-generator';E='horizon-eye-brow';N='horizon-nose-mouth'
+          import numpy as np
+          study_dir=out/'identity-fusion-001';study_dir.mkdir(exist_ok=True)
+          all_grooms={'short02':hair_library['short02']}
+          groom_audit={}
+          # Capture genuine MPFB macro geometry at three independent library anchors.
+          # These are software morph basis labels, not a taxonomy of human ethnicity.
+          # Keep the original donor topology and use only head displacements.
+          def array_coords(obj):
+              # Evaluate the relative shape keys on original topology, before helper masks.
+              # Original donor IDs (including eye helpers) cannot index a post-mask mesh.
+              bpy.context.view_layer.update()
+              blocks=obj.data.shape_keys.key_blocks
+              xyz=np.array([tuple(v.co) for v in blocks[0].data],dtype=np.float64)
+              for key in list(blocks)[1:]:
+                  if key.mute or abs(key.value)<1e-8:continue
+                  cur=np.array([tuple(v.co) for v in key.data],dtype=np.float64)
+                  ref=np.array([tuple(v.co) for v in key.relative_key.data],dtype=np.float64)
+                  xyz+=(cur-ref)*key.value
+              assert len(xyz)==len(obj.data.vertices)
+              return xyz
+          def put_key(obj,name,delta):
+              bas=np.array([tuple(v.co) for v in obj.data.shape_keys.key_blocks[0].data],dtype=np.float64)
+              assert bas.shape==delta.shape,(obj.name,bas.shape,delta.shape)
+              sk=obj.shape_key_add(name=name,from_mix=False)
+              sk.data.foreach_set('co',(bas+delta).astype(np.float32).ravel())
+              sk.slider_min=0;sk.slider_max=1;sk.value=0
+          human.hide_set(False)
+          for src,_,_ in fitted:src.hide_set(False)
+          for k in human.data.shape_keys.key_blocks:
+              if k.name in selected:k.value=0
+          macro_props=('african','asian','caucasian')
+          original_props={k:P.get_value(k,entity_reference=human) for k in (*macro_props,'age')}
+          def set_macro(values,age):
+              for key,val in zip(macro_props,values):
+                  P.set_value(key,float(val),entity_reference=human)
+              P.set_value('age',float(age),entity_reference=human)
+              T.reapply_macro_details(human)
+              for k in human.data.shape_keys.key_blocks:
+                  if k.name in selected:k.value=0
+              bpy.context.view_layer.update()
+          def refit_sources():
+              refit_official_assets()
+              return [np.array([tuple(v) for v in snapshot(src)],dtype=np.float64) for src,_,_ in fitted]
+          set_macro([original_props[k] for k in macro_props],original_props['age'])
+          donor0=array_coords(human)
+          assert len(donor0)==len(base) and max(ids)<len(donor0)
+          print('HORIZON_HERITAGE_SOURCE_TOPOLOGY',len(donor0),flush=True)
+          fit0=refit_sources()
+          eye_vids=[]
+          for side in ('l','r'):
+              vg=human.vertex_groups.get('helper-'+side+'-eye')
+              eye_vids.append([v.index for v in human.data.vertices if any(g.group==vg.index and g.weight>0 for g in v.groups)])
+          assert all(len(v)>20 and max(v)<len(donor0) for v in eye_vids), 'Invalid donor eye helper mapping'
+          def center_radius(points):
+              lo=points.min(axis=0);hi=points.max(axis=0)
+              return (lo+hi)*.5,float(np.linalg.norm(hi-lo)/(2*np.sqrt(3)))
+          macro_names=[]
+          macro_audit={}
+          for idx,label in enumerate(('A','B','C')):
+              weights=[0.,0.,0.];weights[idx]=1.
+              # 0.38 is a younger MPFB age-slider setting, not a verified chronological age.
+              set_macro(weights,.38)
+              full=array_coords(human)
+              assert full.shape==donor0.shape
+              # Register the same head vertices into the original head coordinate frame.
+              # Age and body macros move the entire head by centimeters. Remove that
+              # translation and isotropic size change, not the local facial proportions.
+              idx_head=np.array(ids,dtype=int)
+              ref_head=donor0[idx_head];raw_head=full[idx_head]
+              ref_center=ref_head.mean(axis=0);raw_center=raw_head.mean(axis=0)
+              aa=raw_head-raw_center;bb=ref_head-ref_center
+              denom=float(np.sum(aa*aa))
+              assert denom>1e-8
+              scale=float(np.sum(aa*bb)/denom)
+              assert .4<scale<2.5,(label,'invalid alignment scale',scale)
+              def align(points):
+                  return (points-raw_center)*scale+ref_center
+              aligned=align(full)
+              raw_hd=raw_head-ref_head
+              local_hd=aligned[idx_head]-ref_head
+              max_local=float(np.linalg.norm(local_hd,axis=1).max())
+              assert max_local>.001,(label,'aligned macro delta too small')
+              # Cap unusually large local changes while preserving their direction.
+              gain=min(1.,.024/max_local)
+              hd=local_hd*gain
+              name='heritage-basis-'+label
+              put_key(head,name,hd)
+              for obj,vid in zip(eyes,eye_vids):
+                  c0,r0=center_radius(donor0[vid]);c1,r1=center_radius(aligned[vid])
+                  bas=np.array([tuple(v.co) for v in obj.data.shape_keys.key_blocks[0].data])
+                  assert r0>.005 and r1>.005,(label,r0,r1)
+                  put_key(obj,name,(c1+(bas-c0)*(r1/r0)-bas)*gain)
+              fitted_now=refit_sources()
+              for (_,dst,_),a,b in zip(fitted,fit0,fitted_now):put_key(dst,name,(align(b)-a)*gain)
+              macro_names.append(name)
+              macro_audit[label]={'source_property':macro_props[idx],'weights':weights,'age_slider':.38,
+                'actual_properties':{k:float(P.get_value(k,entity_reference=human)) for k in macro_props},
+                'raw_head_rms_mm':float(np.sqrt(np.mean(np.sum(raw_hd**2,axis=1)))*1000),
+                'removed_center_shift_mm':float(np.linalg.norm(raw_center-ref_center)*1000),
+                'alignment_scale':scale,'local_gain':gain,
+                'head_rms_mm':float(np.sqrt(np.mean(np.sum(hd**2,axis=1)))*1000),
+                'head_max_mm':float(np.max(np.linalg.norm(hd,axis=1))*1000)}
+              print('HORIZON_HERITAGE_MACRO',label,json.dumps(macro_audit[label]),flush=True)
+          set_macro([original_props[k] for k in macro_props],original_props['age'])
+          refit_sources()
+          for src,_,_ in fitted:src.hide_render=True;src.hide_set(True)
+          human.hide_render=True;human.hide_set(True)
+          # Hair builders transfer these keys through their existing scalp anchors.
+          exported.extend(macro_names)
+          assert len(set(exported))==len(exported)
+          apply_recipe({})
+          # Build the six approved hairstyle assets from the existing procedural builders.
+          for module,labels in [
+           ('horizon-mpfb2',['01-messy-fringe','02-modern-quiff']),
+           ('horizon-hair-long',['03-tied-braids','04-long-flow']),
+           ('horizon-hair-curly-curtains',['05-curly-fade','06-curtains'])]:
+              section(module,'W=H=1024','def export_crop')
+              for label in labels:
+                  apply_recipe({})
+                  obj,report=build_crop(label,specs[label])
+                  objects.append(obj);all_grooms[label]=obj
+                  groom_audit[label]=report
+                  obj.hide_render=True;obj.hide_set(True)
+                  print('HORIZON_IDENTITY_GROOM',label,report['vertices'],flush=True)
+          # Head seam mask and skin shader from 002. Do not rerun its candidate generator.
+          section(F,'# Face Generator 002:','candidate_ranges=')
+          section(F,'# Skin blend is independent','rng=random.Random(512039)')
+          section(F,'def predict(recipe):','pool=[]')
+          study_dir=out/'identity-fusion-001'
+          # Eye presets, independently generated brow assets, and the same eyelid/eye fitting.
+          section(E,'# Eye & Brow Studio 001:','def add_delta(obj,label,delta):')
+          study_dir=out/'identity-fusion-001'
+          eye_specs=specs.copy();eye_deltas={};eye_roi=roi.copy()
+          for label,spec in eye_specs.items():
+              recipe=dict(star);recipe.update(spec['native'])
+              apply_recipe(recipe)
+              raw=evaluated(head)
+              native_head=head0+(raw-head0)*roi[:,None]
+              native_lash=evaluated(lash);native_eye=[evaluated(o) for o in eyes]
+              nc=[eye_bounds(v)[0] for v in native_eye];nr=[eye_bounds(v)[1] for v in native_eye]
+              sculpt=warp(native_head,head0,nc,nr,spec);sculpt[protected]=head0[protected]
+              ld=warp(native_lash,lash0,nc,nr,spec)-lash0
+              ed=[]
+              for v,old in zip(native_eye,eye0):
+                  q=v.copy();q[:,1]+=spec['depth'];ed.append(q-old)
+              eye_deltas[label]=(sculpt-head0,ld,ed)
+          apply_recipe(star)
+          # Nose and mouth regions, anatomical local sculpt functions and strain validation.
+          section(N,'# Nose & Mouth Studio 001:','def add_style(label,delta):')
+          study_dir=out/'identity-fusion-001'
+          nose_deltas={};mouth_deltas={}
+          for label,spec in nose_specs.items():
+              nose_deltas[label]=safe_delta(sculpt_nose(spec),nose_mask,label)[0]
+          for label,spec in mouth_specs.items():
+              mouth_deltas[label]=safe_delta(sculpt_mouth(spec),mouth_mask,label)[0]
+          apply_recipe(star)
+          base_ranges={'head-scale-horiz':.24,'head-scale-vert':.20,'head-scale-depth':.20,
+           'forehead-projection':.23,'forehead-temple':.22,'chin-width':.45,'chin-height':.38,
+           'chin-bones':.40,'chin-cleft':.20,'cheek-bones':.48,'cheek-volume':.46,'cheek-inner':.32,
+           'chin-jaw-drop':.30,'chin-prognathism':.33,'mandible-angle':.33,'ear-scale':.22,'ear-wing':.20}
+          families={
+           'oval':{'head-scale-horiz':-.10,'chin-width':-.14,'cheek-volume':.10},
+           'square':{'chin-width':.24,'chin-bones':.18,'mandible-angle':.20,'cheek-volume':-.12},
+           'round':{'head-scale-horiz':.13,'cheek-volume':.22,'chin-height':-.14},
+           'long':{'head-scale-vert':.14,'head-scale-horiz':-.12,'chin-height':.18},
+           'diamond':{'cheek-bones':.28,'chin-width':-.12,'cheek-volume':-.10}}
+          eye_strength={'01-almond':.95,'02-round':.58,'03-hooded':.58,'04-deep-set':.80,'05-upturned':.85,'06-downturned':.80}
+          nose_strength={'N01-straight':1.,'N02-roman':.48,'N03-upturned':.56,'N04-broad':.53,'N05-narrow':.86,'N06-rounded':.90}
+          mouth_strength={'M01-balanced':1.,'M02-full':.60,'M03-thin':.90,'M04-wide':.52,'M05-compact':.50,'M06-cupids-bow':.85}
+          assert set(eye_strength)==set(eye_deltas)
+          assert set(nose_strength)==set(nose_deltas) and set(mouth_strength)==set(mouth_deltas)
+          def install(obj,name,d):
+              basis=np.array([tuple(p.co) for p in obj.data.shape_keys.key_blocks[0].data])
+              k=obj.shape_key_add(name=name,from_mix=False)
+              k.data.foreach_set('co',(basis+d).astype(np.float32).ravel())
+              k.slider_min=0;k.slider_max=1;k.value=0
+          for label,(hd,ld,ed) in eye_deltas.items():
+              key='identity-eye-'+label
+              install(head,key,hd);install(lash,key,ld)
+              for obj,d in zip(eyes,ed):install(obj,key,d)
+          for region,table in [('nose',nose_deltas),('mouth',mouth_deltas)]:
+              for label,d in table.items():install(head,'identity-'+region+'-'+label,d)
+          rng=random.Random(230033)
+          regions=[eye_roi>.25,nose_mask>.25,mouth_mask>.25]
+          pool=[];rejected=0
+          # Nine deliberately overlapping starting mixes, not real-world ethnicity labels.
+          # Final character cultural/national identity remains separately authored.
+          heritage_mixes=[
+           (.80,.10,.10),(.10,.80,.10),(.10,.10,.80),
+           (.60,.30,.10),(.30,.60,.10),(.60,.10,.30),
+           (.30,.10,.60),(.10,.60,.30),(.33,.33,.34)]
+          def macro_shift(weights):
+              return sum((deltas[n]*w for n,w in zip(macro_names,weights)),np.zeros_like(star_xyz))
+          # Verify the three masked source anchors differ geometrically after registration.
+          macro_distances={}
+          for ai in range(3):
+              for bi in range(ai+1,3):
+                  diff=(deltas[macro_names[ai]]-deltas[macro_names[bi]])[face_ids]
+                  macro_distances[macro_names[ai]+' / '+macro_names[bi]]=float(np.sqrt(np.mean(np.sum(diff*diff,axis=1)))*1000)
+          print('HORIZON_HERITAGE_ANCHOR_DISTANCES_MM',json.dumps(macro_distances),flush=True)
+          assert max(macro_distances.values())>.5, 'Macro anchors do not differ after registration'
+          # Load the previously validated architecture functions in their own namespace.
+          # In particular, do not replace the eye studio's warp or its landmark variables.
+          apply_recipe(star)
+          arch_ns=dict(globals())
+          arch_src=lab('horizon-face-architecture')
+          a0=arch_src.index('def coords(obj):');a1=arch_src.index('def install(obj,label,d):',a0)
+          exec(compile(arch_src[a0:a1],'architecture:validated','exec'),arch_ns)
+          arch_specs=arch_ns['specs']
+          assert len(arch_specs)==8
+          arch_warp=arch_ns['warp']
+          arch_check=arch_ns['check']
+          arch_native=arch_ns['native_recipe']
+          arch_labels=list(arch_specs)
+          arch_strength={k:(.68 if k=='03-long' else .78 if k=='06-diamond' else .92) for k in arch_labels}
+          # Predict eye geometry with exactly the same native key weights as apply_recipe.
+          eye_models=[]
+          for obj in eyes:
+              keys0=obj.data.shape_keys.key_blocks
+              basis=np.array([tuple(p.co) for p in keys0[0].data],dtype=np.float64)
+              table={key.name:np.array([tuple(p.co) for p in key.data],dtype=np.float64)-basis for key in list(keys0)[1:]}
+              eye_models.append((basis,table))
+          def eye_predict(index,recipe,heritage,ek,es):
+              basis,table=eye_models[index]
+              q=basis.copy();weights={}
+              for ident,value in recipe.items():
+                  c=control_map[ident]
+                  name=c['positive'] if value>0 else c['negative']
+                  if name:weights[name]=abs(value)
+              for name,value in zip(macro_names,heritage):weights[name]=value
+              weights['identity-eye-'+ek]=es
+              for name,value in weights.items():
+                  if name in table and value:q+=table[name]*value
+              return q
+          def fused_warp(q,spec,gain):
+              return q+gain*(arch_warp(q,spec)-q)
+          rejection_counts={k:0 for k in arch_labels}
+          accepted_counts={k:0 for k in arch_labels}
+          # Exactly ten trials per architecture x heritage blend cell.
+          for i in range(720):
+              arch=arch_labels[i%8]
+              group=(i//8)%9
+              spec=arch_specs[arch]
+              w=np.array(heritage_mixes[group])+np.array([rng.uniform(-.035,.035) for _ in range(3)])
+              w=np.clip(w,.025,1);w=w/w.sum()
+              recipe=arch_native(spec)
+              # Moderate the native part of the two previously excessive structures.
+              strength=arch_strength[arch]
+              for ident,value in spec['native'].items():
+                  c=control_map[ident]
+                  v=star.get(ident,0)+(recipe[ident]-star.get(ident,0))*strength
+                  recipe[ident]=max(c['min'],min(c['max'],v))
+                  if recipe[ident]==0 and not c['negative']:recipe[ident]=1e-6
+              # Keep variation subtle within each intentional architecture.
+              for ident in ('chin-width','cheek-volume','chin-height','forehead-temple','ear-scale','ear-wing'):
+                  c=control_map.get(ident)
+                  if not c:continue
+                  v=recipe.get(ident,0)+rng.uniform(-.085,.085)
+                  recipe[ident]=max(c['min'],min(c['max'],v))
+                  if recipe[ident]==0 and not c['negative']:recipe[ident]=1e-6
+              ek=rng.choice(list(eye_specs));nk=rng.choice(list(nose_specs));mk=rng.choice(list(mouth_specs))
+              bk=rng.choice(list(eye_specs))
+              es=min(1,eye_strength[ek]*rng.uniform(.76,.96))
+              ns=min(1,nose_strength[nk]*rng.uniform(.78,.96))
+              ms=min(1,mouth_strength[mk]*rng.uniform(.76,.96))
+              local_xyz=predict(recipe)+eye_deltas[ek][0]*es+nose_deltas[nk]*ns+mouth_deltas[mk]*ms
+              valid=None
+              # Maintain architecture as the main identity axis; attenuate local blends only if needed.
+              for amplitude,scale in ((.65,1.),(.49,1.),(.34,.90),(.26,.78)):
+                  heritage=(w*amplitude).tolist()
+                  gain=strength*scale
+                  xyz=fused_warp(local_xyz+macro_shift(heritage),spec,gain)
+                  xyz[locked]=star_xyz[locked]
+                  metric=arch_check(xyz)
+                  if not metric or metric['face_rms_m']<.0014:continue
+                  ers=[]
+                  for ei,obj in enumerate(eyes):
+                      q=fused_warp(eye_predict(ei,recipe,heritage,ek,es),spec,gain)
+                      ers.append(arch_ns['eye_shape_ratios'](obj,q))
+                  if min(min(r) for r in ers)<.74 or max(max(r) for r in ers)>1.30:continue
+                  valid=(metric,ers);break
+              if not valid:
+                  rejected+=1;rejection_counts[arch]+=1;continue
+              metric,ers=valid
+              accepted_counts[arch]+=1
+              diff=xyz-star_xyz
+              descriptor=np.concatenate([diff[face_ids].ravel()/np.sqrt(len(face_ids))]+[diff[m].ravel()/np.sqrt(m.sum()) for m in regions])
+              pool.append({'architecture':arch,'architecture_gain':gain,'heritage_group':group,
+                'macro_weights':heritage,'recipe':recipe,'eye':ek,'nose':nk,'mouth':mk,'brow':bk,
+                'strengths':[es,ns,ms],'descriptor':descriptor,'metric':metric,'eye_axis_ratios':ers})
+          print('HORIZON_FUSION_POOL',json.dumps({'accepted_by_architecture':accepted_counts,'rejected_by_architecture':rejection_counts}),flush=True)
+          assert min(accepted_counts.values())>=3,('insufficient fusion candidates',accepted_counts)
+          features=np.stack([p['descriptor'] for p in pool])
+          chosen=[];counts={k:0 for k in eye_specs};group_counts={g:0 for g in range(9)}
+          arch_counts={k:0 for k in arch_labels}
+          distance=np.linalg.norm(features,axis=1)
+          for round_idx in range(3):
+              for arch in arch_labels:
+                  avail=[i for i,p in enumerate(pool) if i not in chosen and p['architecture']==arch]
+                  # Prefer diversity in both geometric descriptors and the heritage/eye choices.
+                  j=max(avail,key=lambda i:float(distance[i])/(1+.07*group_counts[pool[i]['heritage_group']]+.04*counts[pool[i]['eye']]))
+                  chosen.append(j);arch_counts[arch]+=1;counts[pool[j]['eye']]+=1
+                  group_counts[pool[j]['heritage_group']]+=1
+                  distance=np.minimum(distance,np.linalg.norm(features-features[j],axis=1))
+          assert len(chosen)==24
+          def set_tone(depth,undertone):
+              blend.inputs[0].default_value=depth
+              tint.inputs[2].default_value=(.88+.06*undertone,.84,.82-.06*undertone,1)
+          brow_old.hide_render=True;brow_old.hide_set(True)
+          for o in hair_library.values():o.hide_render=True;o.hide_set(True)
+          def show_hair(name):
+              for k,obj in all_grooms.items():
+                  obj.hide_render=k!=name;obj.hide_set(k!=name)
+          def apply_macro(p):
+              for obj in objects:
+                  for name,weight in zip(macro_names,p['macro_weights']):
+                      key=obj.data.shape_keys.key_blocks.get(name)
+                      if key:key.value=weight
+              bpy.context.view_layer.update()
+          def activate(p):
+              apply_recipe(p['recipe']);apply_macro(p)
+              es,ns,ms=p['strengths']
+              for obj in [head,lash]+eyes:
+                  obj.data.shape_keys.key_blocks['identity-eye-'+p['eye']].value=es
+              head.data.shape_keys.key_blocks['identity-nose-'+p['nose']].value=ns
+              head.data.shape_keys.key_blocks['identity-mouth-'+p['mouth']].value=ms
+              bpy.context.view_layer.update()
+          scene.render.resolution_x=640;scene.render.resolution_y=640
+          scene.cycles.samples=24;scene.cycles.use_denoising=True
+          cam.data.ortho_scale=height*.245
+          target=target+Vector((0,0,-.018))
+          hair_names=list(all_grooms);accepted=[];brow_objects=[];face_results={}
+          # Bake complete coordinated identity keys relative to each object's actual neutral basis.
+          # The original 114-morph library stays present; use only one Fusion key at a time.
+          def activate_fusion(key):
+              apply_recipe({})
+              for obj in objects:
+                  obj.data.shape_keys.key_blocks[key].value=1
+              bpy.context.view_layer.update()
+          def bake_fusion(p,label):
+              spec=arch_specs[p['architecture']];gain=p['architecture_gain']
+              apply_recipe(p['recipe']);apply_macro(p)
+              registered_brow=fused_warp(evaluated(brow_old),spec,gain)
+              activate(p)
+              desired={}
+              for obj in objects:
+                  desired[obj.name]=fused_warp(evaluated(obj),spec,gain)
+              desired[head.name][locked]=star_xyz[locked]
+              es,ns,ms=p['strengths']
+              pred=fused_warp(predict(p['recipe'])+macro_shift(p['macro_weights'])+
+                  eye_deltas[p['eye']][0]*es+nose_deltas[p['nose']]*ns+mouth_deltas[p['mouth']]*ms,spec,gain)
+              pred[locked]=star_xyz[locked]
+              assert np.max(np.linalg.norm(desired[head.name]-pred,axis=1))<4e-6,label
+              for ei,obj in enumerate(eyes):
+                  ep=fused_warp(eye_predict(ei,p['recipe'],p['macro_weights'],p['eye'],es),spec,gain)
+                  assert np.max(np.linalg.norm(ep-desired[obj.name],axis=1))<4e-6,(label,obj.name)
+              key='fusion-'+label
+              apply_recipe({})
+              for obj in objects:
+                  base=np.array([tuple(v.co) for v in obj.data.shape_keys.key_blocks[0].data],dtype=np.float64)
+                  install(obj,key,desired[obj.name]-base)
+              activate_fusion(key)
+              assert np.max(np.linalg.norm(evaluated(head)-pred,axis=1))<4e-6,label
+              return key,registered_brow
+          for number,j in enumerate(chosen,1):
+              p=pool[j];label=f'F{number:03d}'
+              key,brow0=bake_fusion(p,label)
+              xyz=evaluated(head)
+              metrics=arch_check(xyz);assert metrics is not None,label
+              centers=[eye_bounds(evaluated(o))[0] for o in eyes]
+              brow_spec=dict(eye_specs[p['brow']])
+              brow_spec['brow_thickness']=1+.74*(brow_spec['brow_thickness']-1)
+              brow_spec['brow_arch']*=.72;brow_spec['brow_lift']*=.68
+              brow_spec['density']=min(.96,brow_spec['density'])
+              brow=brow_geometry(f'{number:02d}-fusion',brow_spec,xyz)
+              brow_objects.append(brow)
+              # Controlled identity comparison first, then styled portrait.
+              set_tone(.30,0);show_hair('short02')
+              for deg in (0,40):render_angle(label+'-neutral',deg)
+              depth=((number*5)%9+rng.uniform(.14,.86))/9
+              undertone=rng.uniform(-.65,.65);hair_name=hair_names[(number-1)%len(hair_names)]
+              set_tone(depth,undertone);show_hair(hair_name)
+              for deg in (0,40):render_angle(label,deg)
+              entry={k:v for k,v in p.items() if k not in ('descriptor','metric')}
+              entry.update({'id':label,'baked_key':key,'hair':hair_name,'skin_mix':depth,'undertone':undertone,
+                  'metrics':metrics,'brow_parameters':brow_spec,
+                  'eye_spacing_mm':float(abs(centers[0][0]-centers[1][0])*1000)})
+              accepted.append(entry)
+              face_results[label]=xyz[face_ids].copy()
+              print('HORIZON_FUSION_VARIANT',label,json.dumps({k:v for k,v in entry.items() if k!='recipe'}),flush=True)
+              brow.hide_render=True;brow.hide_set(True)
+          brow_objects[-1].hide_render=False;brow_objects[-1].hide_set(False)
+          pairs={}
+          for i,a in enumerate(accepted):
+              for b in accepted[i+1:]:
+                  diff=face_results[a['id']]-face_results[b['id']]
+                  pairs[a['id']+' / '+b['id']]=float(np.sqrt(np.mean(np.sum(diff*diff,axis=1)))*1000)
+          audit={'tested':720,'valid_pool':len(pool),'rejected':rejected,'rendered':len(accepted),
+           'architecture_counts':arch_counts,'heritage_mix_counts':group_counts,'eye_counts':counts,
+           'accepted_by_architecture':accepted_counts,'rejected_by_architecture':rejection_counts,
+           'macro_sources':macro_audit,'macro_mixes':heritage_mixes,'hair_library':groom_audit,
+           'min_pairwise_face_mm':min(pairs.values()),'mean_pairwise_face_mm':float(np.mean(list(pairs.values()))),
+           'max_pairwise_face_mm':max(pairs.values()),'pairwise_face_rms_mm':pairs,
+           'neck_vertices':len(locked),'max_neck_drift_m':max(p['metrics']['neck_drift_m'] for p in accepted),
+           'candidates':accepted,'scope':'Blender fusion preview with 24 complete coordinated identity keys; only one fusion key active at a time. Generated brows are individual objects. Neutral comparison uses same skin and hair. Geometry checks do not certify aesthetics, lip/eye contact or age. Hair Polish 002, Godot integration, animation and runtime performance remain separate.'}
+          (study_dir/'fusion-audit.json').write_text(json.dumps(audit,indent=2))
+          print('HORIZON_IDENTITY_FUSION_001',json.dumps({k:v for k,v in audit.items() if k not in ('candidates','pairwise_face_rms_mm')}),flush=True)
+          bpy.ops.file.pack_all()
+          bpy.ops.wm.save_as_mainfile(filepath=str(study_dir/'horizon-identity-fusion-001.blend'))
+          IDENTITY
+          python3 -m py_compile /tmp/mpfb_test.py
+          blender --background --python-exit-code 1 --python /tmp/mpfb_test.py
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: horizon-identity-fusion-001-review
+          path: review/identity-fusion-001/
+          if-no-files-found: warn
+          retention-days: 7
