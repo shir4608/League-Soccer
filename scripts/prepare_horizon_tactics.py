@@ -114,13 +114,6 @@ edit(tc,"          const float rhythmRunThreshold=HorizonEvolutionEnabled()\n   
           if(HorizonTeamPreset(team->GetID())>=0)
             rhythmRunThreshold*=1.f-0.13f*(HorizonTeamOrder(team->GetID(),HorizonTactics::Win)-1);""")
 # Positional layer: coordinate sign uses existing own-goal convention; keep offside protection.
-edit(tc,"  float startDistance =\n      30.0f + 20.0f * offensivenessBias;",
-"""  float startDistance =
-      30.0f + 20.0f * offensivenessBias;
-  if(HorizonTeamPreset(team->GetID())>=0)
-    startDistance+=5.f*(HorizonTeamOrder(team->GetID(),HorizonTactics::Line)-2);
-  //""")
-# Above replacement leaves original trailing explanatory comment valid.
 edit(tc,"  float centerY = clamp(ballY, -pitchHalfH, pitchHalfH);",
 """  if(HorizonTeamPreset(team->GetID())>=0) {
     const int tid=team->GetID();
