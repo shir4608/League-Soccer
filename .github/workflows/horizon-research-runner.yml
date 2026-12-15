@@ -1,0 +1,39 @@
+name: Horizon Research Runner 1.0.100
+on:
+  push:
+    branches: [horizon-research-runner-100]
+    paths:
+      - '.github/workflows/horizon-research-runner.yml'
+      - 'scripts/horizon_research_runner.py'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  research:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        case: [0,1,2,3,4,5,6,7,8,9]
+      max-parallel: 5
+    steps:
+      - uses: actions/checkout@v4
+      - name: Dependencies
+        run: bash scripts/setup_linux_deps.sh
+      - name: Prepare Evolution source
+        run: |
+          python3 -m py_compile scripts/horizon_research_runner.py
+          python3 scripts/horizon_research_runner.py prepare
+      - name: Build Linux simulation
+        run: |
+          cmake -S . -B build-research -G Ninja -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=OFF
+          cmake --build build-research --parallel 2
+      - name: Run full AI match
+        run: python3 scripts/horizon_research_runner.py run --case ${{ matrix.case }}
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: Horizon-research-match-${{ matrix.case }}
+          path: research-output/
+          if-no-files-found: warn
