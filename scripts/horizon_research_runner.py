@@ -35,6 +35,7 @@ def prepare():
     edit("src/menu/menutask.cpp","bool MenuTask::QuickStart() {",
          'bool MenuTask::QuickStart() {\n  if (std::getenv("HZ_RESEARCH_DIR")) return true;')
     m="src/onthepitch/match.cpp"
+    edit(m,'#include <random>','#include <random>\n#include <fstream>')
     # Direct trace from the simulation tick, not UI estimates or lossy polling.
     edit(m,"  const std::string packet=o.str();",'''  const std::string packet=o.str();
   if (const char* dir=std::getenv("HZ_RESEARCH_DIR")) {
