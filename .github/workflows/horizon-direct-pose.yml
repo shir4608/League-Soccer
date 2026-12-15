@@ -1,7 +1,7 @@
-name: Horizon Touch Control 1.0.96
+name: Horizon Career Control Isolation 1.0.97
 on:
   push:
-    branches: [horizon-touch-96]
+    branches: [horizon-career-isolation-97]
     paths: ['.github/workflows/horizon-direct-pose.yml']
   workflow_dispatch:
 permissions:
@@ -21,6 +21,7 @@ jobs:
           python3 scripts/prepare_embedded_kickoff.py
           python3 scripts/prepare_embedded_recovery.py
           python3 scripts/prepare_horizon_touch.py
+          python3 scripts/prepare_horizon_career_isolation.py
           python3 - <<'PY'
           from pathlib import Path
           p=Path("src/onthepitch/match.cpp")
@@ -311,7 +312,7 @@ jobs:
           path: tested-probe
           github-token: ${{ github.token }}
           run-id: 49088044978
-      - name: Build touch native upgrade for 1.0.95
+      - name: Build career isolation native upgrade for 1.0.96
         run: |
           python3 - <<'PY'
           import json,hashlib
@@ -327,16 +328,16 @@ jobs:
               assert data.count(old)==1 and len(new)<=len(old),(old,data.count(old))
               return data.replace(old,new.ljust(len(old),b'\0'),1)
           files={
-            'bin/libhz96.so':rename(one('new-core','libmain.so'),b'libmain.so',b'libhz96.so'),
-            'bin/libembedded_probe_h96.so':rename(one('tested-probe','libembedded_probe.so'),b'libfootball_core.so',b'libhz96.so'),
-            'bin/probe.gdextension':b'[configuration]\nentry_symbol = "embedded_probe_init"\ncompatibility_minimum = "4.3"\nreloadable = false\n[libraries]\nandroid.arm64 = "res://bin/libembedded_probe_h96.so"\n[dependencies]\nandroid.arm64 = { "res://bin/libhz96.so": "" }\n',
-            'README_1.0.96.txt':b'Horizon native touch engine. Requires matching Godot touch client; restart Android Godot completely. Runtime not yet verified.\n'
+            'bin/libhz97.so':rename(one('new-core','libmain.so'),b'libmain.so',b'libhz97.so'),
+            'bin/libembedded_probe_h97.so':rename(one('tested-probe','libembedded_probe.so'),b'libfootball_core.so',b'libhz97.so'),
+            'bin/probe.gdextension':b'[configuration]\nentry_symbol = "embedded_probe_init"\ncompatibility_minimum = "4.3"\nreloadable = false\n[libraries]\nandroid.arm64 = "res://bin/libembedded_probe_h97.so"\n[dependencies]\nandroid.arm64 = { "res://bin/libhz97.so": "" }\n',
+            'README_1.0.97.txt':b'Horizon career isolation native engine. Requires matching 1.0.97 Godot client; restart Android Godot completely. Runtime not yet verified.\n'
           }
-          for key in ('bin/libhz96.so','bin/libembedded_probe_h96.so'):
+          for key in ('bin/libhz97.so','bin/libembedded_probe_h97.so'):
               Path(key).parent.mkdir(exist_ok=True)
               Path(key).write_bytes(files[key])
-          manifest={'format':'horizon-source-patch-1','project':'horizon','base_version':'1.0.95','target_version':'1.0.96','files':{k:hashlib.sha256(v).hexdigest() for k,v in files.items()},'delete':[]}
-          name='Horizon-1.0.96-Touch-Native-Patch.zip'
+          manifest={'format':'horizon-source-patch-1','project':'horizon','base_version':'1.0.96','target_version':'1.0.97','files':{k:hashlib.sha256(v).hexdigest() for k,v in files.items()},'delete':[]}
+          name='Horizon-1.0.97-Career-Isolation-Native-Patch.zip'
           with ZipFile(name,'w',ZIP_DEFLATED,compresslevel=6) as z:
               z.writestr('manifest.json',json.dumps(manifest,indent=2))
               for k,v in files.items(): z.writestr('payload/'+k,v)
@@ -344,12 +345,12 @@ jobs:
               assert z.testzip() is None
               assert all(hashlib.sha256(z.read('payload/'+k)).hexdigest()==v for k,v in manifest['files'].items())
           PY
-          readelf -h bin/libhz96.so | grep AArch64
-          readelf -d bin/libhz96.so | grep 'Library soname: \[libhz96.so\]'
-          readelf -h bin/libembedded_probe_h96.so | grep AArch64
-          readelf -Ws bin/libhz96.so | grep soccerhype_snapshot
+          readelf -h bin/libhz97.so | grep AArch64
+          readelf -d bin/libhz97.so | grep 'Library soname: \[libhz97.so\]'
+          readelf -h bin/libembedded_probe_h97.so | grep AArch64
+          readelf -Ws bin/libhz97.so | grep soccerhype_snapshot
       - uses: actions/upload-artifact@v4
         with:
-          name: Horizon-1.0.96-Touch-Native-Patch
-          path: Horizon-1.0.96-Touch-Native-Patch.zip
+          name: Horizon-1.0.97-Career-Isolation-Native-Patch
+          path: Horizon-1.0.97-Career-Isolation-Native-Patch.zip
           if-no-files-found: error
