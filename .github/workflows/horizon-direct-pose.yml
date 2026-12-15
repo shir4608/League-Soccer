@@ -2,7 +2,10 @@ name: Horizon Controls and Tactics 1.0.100
 on:
   push:
     branches: [horizon-controls-100]
-    paths: ['.github/workflows/horizon-direct-pose.yml']
+    paths:
+      - '.github/workflows/horizon-direct-pose.yml'
+      - 'scripts/prepare_horizon_controls.py'
+      - 'scripts/prepare_horizon_tactics.py'
   workflow_dispatch:
 permissions:
   contents: read
