@@ -27,7 +27,7 @@ def prepare():
   if (std::getenv("HZ_RESEARCH_DIR")) {
     config->SetBool("quick_start", true);
     config->SetBool("menu_smoke_test_full_match", true);
-    config->SetReal("match_duration_minutes", 5.0f);
+    config->Set("match_duration_minutes", 5.0f);
   }''')
     edit("src/menu/menutask.cpp",'#include <algorithm>','#include <algorithm>\n#include <cstdlib>')
     edit("src/menu/menutask.cpp","    queuedFixture->teamID1 = \"3\";",
