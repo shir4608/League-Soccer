@@ -4,7 +4,8 @@ on:
     branches: [horizon-moments-lab]
     paths:
       - '.github/workflows/horizon-moments-lab.yml'
-      - 'scripts/prepare_horizon_moments.py'
+      - 'scripts/prepare_horizon_moments_v2.py'
+      - 'horizon-client/moments/**'
       - 'scripts/prepare_horizon_controls.py'
       - 'scripts/prepare_horizon_tactics.py'
   workflow_dispatch:
@@ -29,7 +30,7 @@ jobs:
           python3 scripts/prepare_horizon_evolution.py
           python3 scripts/prepare_horizon_controls.py
           python3 scripts/prepare_horizon_tactics.py
-          python3 scripts/prepare_horizon_moments.py
+          python3 scripts/prepare_horizon_moments_v2.py
           python3 - <<'PY'
           from pathlib import Path
           p=Path("src/onthepitch/match.cpp")
@@ -305,47 +306,38 @@ jobs:
           path: ~/.cache/vcpkg/archives
           key: vcpkg-android-arm64-api28-ndk27-${{ hashFiles('vcpkg.json', 'scripts/prepare_android_native.py') }}
 
-  pose_patch:
+  moments_patch:
     needs: native
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
+      - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
         with:
           name: kickoff-native-arm64
           path: new-core
-      - uses: actions/download-artifact@v4
-        with:
-          name: kickoff-native-binaries
-          path: tested-probe
-          github-token: ${{ github.token }}
-          run-id: 49088044978
-      - name: Build Controls and Tactics native upgrade for 1.0.99
+      - name: Package Horizon Moments Lab for 1.0.102.24
         run: |
           python3 - <<'PY'
-          import json,hashlib
+          import hashlib,json
           from pathlib import Path
           from zipfile import ZipFile,ZIP_DEFLATED
-          def one(folder,name):
-              found=list(Path(folder).rglob(name))
-              assert len(found)==1,found
-              return found[0].read_bytes()
-          def rename(data,old,new):
-              old+=b'\0'
-              new+=b'\0'
-              assert data.count(old)==1 and len(new)<=len(old),(old,data.count(old))
-              return data.replace(old,new.ljust(len(old),b'\0'),1)
-          files={
-            'bin/libh100.so':rename(one('new-core','libmain.so'),b'libmain.so',b'libh100.so'),
-            'bin/libembedded_probe_h100.so':rename(one('tested-probe','libembedded_probe.so'),b'libfootball_core.so',b'libh100.so'),
-            'bin/probe.gdextension':b'[configuration]\nentry_symbol = "embedded_probe_init"\ncompatibility_minimum = "4.3"\nreloadable = false\n[libraries]\nandroid.arm64 = "res://bin/libembedded_probe_h100.so"\n[dependencies]\nandroid.arm64 = { "res://bin/libh100.so": "" }\n',
-            'README_1.0.100.txt':b'Horizon Controls and Tactics native engine. Requires matching 1.0.100 Godot client; restart Android Godot completely. Runtime not yet verified.\n'
-          }
-          for key in ('bin/libh100.so','bin/libembedded_probe_h100.so'):
-              Path(key).parent.mkdir(exist_ok=True)
-              Path(key).write_bytes(files[key])
-          manifest={'format':'horizon-source-patch-1','project':'horizon','base_version':'1.0.99','target_version':'1.0.100','files':{k:hashlib.sha256(v).hexdigest() for k,v in files.items()},'delete':[]}
-          name='Horizon-1.0.100-Controls-Tactics-Native-Patch.zip'
+          root=Path('horizon-client/moments')
+          names=('native_match.gd','foundation_ground.gd','front_end/moments_lab.gd','project.godot','README_1.0.102.25.txt')
+          files={name:(root/name).read_bytes() for name in names}
+          assert b'config/version="1.0.102.25"' in files['project.godot']
+          matches=list(Path('new-core').rglob('libmain.so'))
+          assert len(matches)==1,matches
+          data=matches[0].read_bytes()
+          old=bytes('libmain.so','ascii')+bytes(1)
+          new=bytes('libh100.so','ascii')+bytes(1)
+          assert data.count(old)==1 and len(new)<=len(old)
+          data=data.replace(old,new.ljust(len(old),bytes(1)),1)
+          files['bin/libh100.so']=data
+          Path('bin').mkdir(exist_ok=True)
+          Path('bin/libh100.so').write_bytes(data)
+          manifest={'format':'horizon-source-patch-1','project':'horizon','base_version':'1.0.102.24','target_version':'1.0.102.25','files':{k:hashlib.sha256(v).hexdigest() for k,v in files.items()},'delete':[]}
+          name='Horizon-1.0.102.25-Moments-Lab-Patch.zip'
           with ZipFile(name,'w',ZIP_DEFLATED,compresslevel=6) as z:
               z.writestr('manifest.json',json.dumps(manifest,indent=2))
               for k,v in files.items(): z.writestr('payload/'+k,v)
@@ -355,10 +347,9 @@ jobs:
           PY
           readelf -h bin/libh100.so | grep AArch64
           readelf -d bin/libh100.so | grep 'Library soname: \[libh100.so\]'
-          readelf -h bin/libembedded_probe_h100.so | grep AArch64
           readelf -Ws bin/libh100.so | grep soccerhype_snapshot
       - uses: actions/upload-artifact@v4
         with:
-          name: Horizon-1.0.100-Controls-Tactics-Native-Patch
-          path: Horizon-1.0.100-Controls-Tactics-Native-Patch.zip
+          name: Horizon-1.0.102.25-Moments-Lab-Patch
+          path: Horizon-1.0.102.25-Moments-Lab-Patch.zip
           if-no-files-found: error
