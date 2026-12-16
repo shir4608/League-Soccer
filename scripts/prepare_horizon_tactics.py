@@ -158,3 +158,160 @@ edit(el,"                    4000) {  // last touch bias is maximum so he won't 
                      (HorizonTeamOrder(team->GetID(),HorizonTactics::Keeper)==0?5000:
                      HorizonTeamOrder(team->GetID(),HorizonTactics::Keeper)==2?1800:4000):4000)) {  // bounded release delay""")
 print("Ported 11 legacy Team Instructions presets and contextual C++ behavior mappings.")
+
+
+# Evolution 1.0.101: exact Revision B gameplay from successful Run #6.
+def prepare_movement():
+    # Promote the validated Revision B policy; Original remains unchanged.
+    header=r'''#pragma once
+#include "horizon_rhythm.hpp"
+#include <algorithm>
+#include <atomic>
+#include <cstdlib>
+namespace HorizonMovement {
+enum Intent { Hold, Walk, Support, Run, Sprint, Recover, Exempt, Count };
+inline std::atomic<unsigned long> counts[2][Count]{};
+inline bool enabled() {
+  return HorizonEvolutionEnabled();
+}
+inline bool revisionB() {
+  return enabled();
+}
+inline float record(int team,Intent intent,float velocity) {
+  if(team>=0 && team<2) counts[team][intent].fetch_add(1,std::memory_order_relaxed);
+  return velocity;
+}
+inline float unit(float v) { return std::clamp(v,0.f,1.f); }
+}
+'''
+    Path("src/onthepitch/horizon_movement.hpp").write_text(header)
+    el="src/onthepitch/player/controller/elizacontroller.cpp"
+    eh="src/onthepitch/player/controller/elizacontroller.hpp"
+    edit(el,'#include "../../horizon_tactics.hpp"','#include "../../horizon_tactics.hpp"\n#include "../../horizon_movement.hpp"')
+    edit(eh,"  float GetLazyVelocity(float desiredVelocityFloat);",
+         "  float GetLazyVelocity(float desiredVelocityFloat);\n  float GetIntentVelocity(float requested, float legacy, const Vector3& direction);")
+    edit(eh,"  float lastDesiredVelocity;","""  float lastDesiredVelocity;
+  int hzIntent=-1;
+  float hzRequested=-1.f,hzStrategy=-1.f;
+""")
+    g="src/gamedefines.hpp"
+    edit(g,"  float desiredVelocityFloat;\n\n  bool useDesiredLookAt;","""  float desiredVelocityFloat;
+  int hzMovementIntent=-1;
+  float hzRequestedVelocity=-1.f,hzStrategyVelocity=-1.f,hzPreQuantVelocity=-1.f,hzQuantVelocity=-1.f;
+  bool hzContinuous=false;
+
+  bool useDesiredLookAt;""")
+    edit(el,"void ElizaController::RequestCommand(PlayerCommandQueue& commandQueue) {",
+         """void ElizaController::RequestCommand(PlayerCommandQueue& commandQueue) {
+  hzIntent=-1; hzRequested=-1.f; hzStrategy=-1.f;""")
+    edit(el,"Vector3 ElizaController::GetSupportPosition(const MentalImage* mentalImage,",r'''// A/B candidate: regulate ordinary role-strategy movement, not locomotion physics.
+float ElizaController::GetIntentVelocity(float requested,float legacy,const Vector3& direction) {
+  using namespace HorizonMovement;
+  if(!enabled()) return legacy;
+  const int tid=team->GetID();
+  hzRequested=requested;
+  auto note=[&](HorizonMovement::Intent intent,float velocity) {
+    hzIntent=static_cast<int>(intent);
+    hzStrategy=velocity;
+    return HorizonMovement::record(tid,intent,velocity);
+  };
+  const auto now=match->GetActualTime_ms();
+  auto* tc=team->GetController();
+  const auto ball=match->GetBall()->Predict(100).Get2D();
+  const auto pos=player->GetPosition();
+  const float d=(ball-pos).GetLength();
+  const float error=std::max(0.f,requested/distanceToVelocityMultiplier);
+  const bool attack=tc->HasHorizonRhythmPossession();
+  const bool assignedRun=tc->GetAttackingRunPlayer()==player && tc->GetEndApplyAttackingRun_ms()>now;
+  const bool assignedPress=tc->GetTeamPressurePlayer()==player && tc->GetEndApplyTeamPressure_ms()>now;
+  // Preserve ball acquisition, marking, set pieces, keeper and explicit runs.
+  if(!match->IsInPlay() || match->IsInSetPiece() || CastPlayer()->HasPossession() ||
+     CastPlayer()->GetFormationEntry().role==e_PlayerRole_GK ||
+     match->GetDesignatedPossessionPlayer()==player ||
+     team->GetDesignatedTeamPossessionPlayer()==player ||
+     assignedRun || assignedPress || d<8.f)
+    return note(HorizonMovement::Exempt,legacy);
+  const float ownBallX=ball.coords[0]*team->GetSide();
+  const bool goalward=direction.coords[0]*team->GetSide()>0.30f;
+  const bool emergency=!attack && goalward && (ownBallX>24.f || error>13.f);
+  if(emergency || (!attack && CastPlayer()->GetManMarkingID()!=-1 && d<16.f))
+    return note(HorizonMovement::Recover,legacy);
+  // Large displacement and actual attacking lanes still allow fast movement.
+  const bool opportunity=attack && tc->GetHorizonOpportunity()>0.38f &&
+      direction.coords[0]*-team->GetSide()>0.30f && d<28.f && error>5.f;
+  if(opportunity && error>8.f)
+    return note(HorizonMovement::Sprint,legacy);
+  if(error>13.f)
+    return note(HorizonMovement::Run,legacy);
+  const int preset=HorizonTeamPreset(tid);
+  const float press=preset>=0?HorizonTeamOrder(tid,HorizonTactics::Pressing)/4.f:0.5f;
+  // A compact low block should reposition rather than chase. Do not suppress
+  // genuine recovery or designated pressing (handled above).
+  const float calm=unit((d-8.f)/24.f);
+  const float holdRadius=0.40f+0.65f*calm;
+  const float walkRadius=2.2f+2.6f*calm+(!attack?0.8f*(1.f-press):0.f);
+  if(error<holdRadius)
+    return note(HorizonMovement::Hold,std::min(legacy,idleVelocity));
+  const float calmSpeed=revisionB()?1.90f:walkVelocity;
+  if(error<walkRadius && !opportunity)
+    return note(HorizonMovement::Walk,std::min(legacy,calmSpeed));
+  // Smoothly restore normal speed with position error; avoid a global speed cap.
+  const float urgency=unit((error-walkRadius)/std::max(1.f,13.f-walkRadius));
+  const float cap=calmSpeed+(sprintVelocity-calmSpeed)*urgency;
+  if(opportunity) return note(HorizonMovement::Run,legacy);
+  return note(HorizonMovement::Support,std::min(legacy,cap));
+}
+
+Vector3 ElizaController::GetSupportPosition(const MentalImage* mentalImage,''')
+    for name in ("default_def","default_mid","default_off"):
+        p=f"src/onthepitch/player/controller/strategies/offtheball/{name}.cpp"
+        edit(p,"  if (laziness)\n    desiredVelocity = controller->GetLazyVelocity(desiredVelocity);",
+             """  if (laziness) {
+    const float requested=desiredVelocity;
+    desiredVelocity=controller->GetLazyVelocity(desiredVelocity);
+    desiredVelocity=controller->GetIntentVelocity(requested,desiredVelocity,direction);
+  }""")
+    edit(el,"        int huntingPlayersNum = 3;  // was 2; includes players with man marking id",
+         r'''        int huntingPlayersNum = 3;  // original behavior retained in control group
+        if(HorizonMovement::enabled()) {
+          const int tid=team->GetID();
+          const int preset=HorizonTeamPreset(tid);
+          const int press=preset>=0?HorizonTeamOrder(tid,HorizonTactics::Pressing):2;
+          const bool danger=opp->GetPosition().coords[0]*team->GetSide()>28.f;
+          huntingPlayersNum=danger?3:(press>=3?2:1);
+        }''')
+    # Only ordinary role-strategy motion bypasses controller quantization.
+    # The 1.90 m/s target is deliberately above the engine's 1.8 idle
+    # boundary, allowing the existing low-speed locomotion family to be used.
+    edit(el,"    inputVelocityFloat = RangeVelocity(inputVelocityFloat);  // emulate controller quantization\n\n    _MovementCommand(commandQueue, forceMagnet, extraHaste);",
+         r'''    const float hzBefore=inputVelocityFloat;
+    const float hzQuant=RangeVelocity(inputVelocityFloat);
+    const bool hzOrdinary=HorizonMovement::enabled() && hzIntent>=0 &&
+      (hzIntent==HorizonMovement::Hold || hzIntent==HorizonMovement::Walk ||
+       hzIntent==HorizonMovement::Support) && !forceMagnet && !extraHaste &&
+      !CastPlayer()->HasPossession() && !CastPlayer()->GetExternalController() &&
+      match->GetDesignatedPossessionPlayer()!=player &&
+      team->GetDesignatedTeamPossessionPlayer()!=player;
+    const bool hzContinuous=HorizonMovement::revisionB() && hzOrdinary &&
+      hzIntent!=HorizonMovement::Hold && hzBefore>=idleDribbleSwitch && hzBefore<dribbleVelocity;
+    inputVelocityFloat=hzContinuous?hzBefore:hzQuant;
+    _MovementCommand(commandQueue, forceMagnet, extraHaste);
+    if(HorizonMovement::enabled() && hzIntent>=0 && !commandQueue.empty()) {
+      auto& c=commandQueue.back();
+      if(c.desiredFunctionType==e_FunctionType_Movement) {
+        c.hzMovementIntent=hzIntent;
+        c.hzRequestedVelocity=hzRequested;
+        c.hzStrategyVelocity=hzStrategy;
+        c.hzPreQuantVelocity=hzBefore;
+        c.hzQuantVelocity=hzQuant;
+        c.hzContinuous=hzContinuous;
+      }
+    }''')
+    m="src/onthepitch/match.cpp"
+    edit(m,'#include "horizon_tactics.hpp"','#include "horizon_tactics.hpp"\n#include "horizon_movement.hpp"')
+    edit(m,r'    << ",\"controls_v\":1"',r'''    << ",\"movement_101\":" << (HorizonMovement::enabled()?"true":"false")
+    << ",\"movement_revision_b\":" << (HorizonMovement::revisionB()?"true":"false")
+    << ",\"controls_v\":1"''')
+
+prepare_movement()
+print('Prepared Evolution 1.0.101 Revision B for Android; Original unchanged.')
