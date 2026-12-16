@@ -115,7 +115,19 @@ def prepare():
 
         if (!ownGoal) {''')
     prepare_movement()
-    print("Prepared Research Runner 2.2: Revision A/B low-speed command audit")
+    # Read-only instrumentation, actual per-player database stats and team AI orders.
+    edit(m,r'        << ",\"has_ball\":" << (p->HasUniquePossession()?"true":"false");',
+         r'''        << ",\"has_ball\":" << (p->HasUniquePossession()?"true":"false")
+        << ",\"role\":" << static_cast<int>(p->GetFormationEntry().role)
+        << ",\"skill\":[" << p->GetStat("technical_shortpass") << ','
+        << p->GetStat("technical_ballcontrol") << ',' << p->GetStat("technical_dribble") << ','
+        << p->GetStat("technical_shot") << ',' << p->GetStat("mental_workrate") << ','
+        << p->GetStat("physical_stamina") << ']';''')
+    edit(m,r'      << ",\"possession_ms\":" << d->GetPossessionTime_ms(t)',
+         r'''      << ",\"coach_run\":" << (GetTeam(t)->GetController()->GetEndApplyAttackingRun_ms()>GetActualTime_ms() && GetTeam(t)->GetController()->GetAttackingRunPlayer()?GetTeam(t)->GetController()->GetAttackingRunPlayer()->GetID():-1)
+      << ",\"coach_press\":" << (GetTeam(t)->GetController()->GetEndApplyTeamPressure_ms()>GetActualTime_ms() && GetTeam(t)->GetController()->GetTeamPressurePlayer()?GetTeam(t)->GetController()->GetTeamPressurePlayer()->GetID():-1)
+      << ",\"possession_ms\":" << d->GetPossessionTime_ms(t)''')
+    print("Prepared Research Runner 3.0: attacking variety, tactical matchups, coach orders and individual profiles")
 
 def prepare_movement():
     # Independent candidate switch. No Android or production branch changes.
@@ -296,8 +308,9 @@ Vector3 ElizaController::GetSupportPosition(const MentalImage* mentalImage,''')
         }
       }''')
 
-PAIRS=[((-1,-1),4101),((-1,-1),4102),((-1,-1),4103),((2,10),4201),((10,2),4201)]
-CASES=[(True,pair,seed,revision_b) for revision_b in (False,True) for pair,seed in PAIRS]
+# Matched side swaps, all with validated Revision B. Keep real database players.
+PAIRS=[((0,0),5101),((0,0),5102),((1,10),5201),((10,1),5201),((3,6),5202),((6,3),5202),((8,2),5203),((2,8),5203),((4,9),5204),((9,4),5204)]
+CASES=[(True,pair,seed,True) for pair,seed in PAIRS]
 NAMES=["Balanced","Wing Play","Gegenpress","Tiki-Taka","Vertical Tiki-Taka","Control Possession","Route One","Fluid Counter Attack","Direct Counter Attack","Catenaccio","Park the Bus"]
 def mean(v): return round(statistics.fmean(v),4) if v else None
 def analyse(directory,pair,evolution,seed,revision_b):
@@ -453,12 +466,137 @@ def analyse(directory,pair,evolution,seed,revision_b):
             "team_means":[{k:mean(v) for k,v in d.items()} for d in metrics],
             "definitions":{"speed_bins_mps":[0.3,2,6],"defensive_depth":"four deepest after excluding deepest player; role proxy, not exact defensive line","duration":"15 minute active simulation scaled to 90 minute match clock","possession":"single HasUniquePossession player; excludes contested and free ball frames","pressing":"defending players near or moving toward ball, not intent","passing_lanes":"geometric proxy, opponents within 1.5m of line; not actual interception prediction","shots_on_target":"legacy linear projection; contact and goal events audited separately","seeds":"paired initial seeds, scheduling may diverge"}}
     result["ok"]=bool(final and final["match_ms"]>=5400000 and live>=100 and valid>=rows*0.98 and len(intents)==2 and sum(map(sum,intents))>0 and all(t for t in traces))
+    result["attack_audit"]=attack_audit(directory)
+    result["runner_version"]="3.0"
+    result["ok"]=result["ok"] and bool(result["attack_audit"]["players"]) and all(len(p["skill"])==6 for p in result["attack_audit"]["players"])
     (directory/"report.json").write_text(json.dumps(result,indent=2))
     if path.exists():
         with path.open("rb") as a,gzip.open(directory/"frames.jsonl.gz","wb",compresslevel=5) as b:
             import shutil; shutil.copyfileobj(a,b)
         path.unlink()
     return result
+
+
+def attack_audit(directory):
+    from collections import Counter
+    from bisect import bisect_right
+    teams=[{"pass_types":Counter(),"pass_origin":Counter(),"pass_direction":Counter(),"shot_zones":Counter(),
+            "chains":0,"chains_final_third":0,"chains_box":0,"chains_shot":0,"entries_third":Counter(),"entries_box":0,
+            "turnover_shots_4s":0,"chain_duration":[],"chain_progress":[],"chain_passes":[],
+            "coach_run_seconds":0.0,"coach_press_seconds":0.0,"coach_run_episodes":0,"coach_press_episodes":0,
+            "coach_run_active_forward_seconds":0.0,"coach_press_active_closing_seconds":0.0,
+            "observed_live_seconds":0.0,"possessed_seconds":0.0,"far_offball_seconds":0.0,"far_forward_seconds":0.0,
+            "open_forward_options_when_owned":[],"shot_distance":[]} for _ in range(2)]
+    profiles={};events=[];spans=[];chain=None;last=None;last_owner=None;last_owned=None;coach_prev=[[-1,-1],[-1,-1]]
+    def finish():
+        nonlocal chain
+        if chain is None:return
+        t,start,end,initial,maxx,third,box,transition=chain
+        if end-start>=200:
+            d=teams[t];d["chains"]+=1;d["chains_final_third"]+=int(third);d["chains_box"]+=int(box)
+            d["chain_duration"].append((end-start)/1000);d["chain_progress"].append(max(0,maxx-initial))
+            spans.append((start,end,t,transition))
+        chain=None
+    path=directory/"frames.jsonl"
+    for line in path.open() if path.exists() else ():
+        try:f=json.loads(line)
+        except (ValueError,UnicodeError):continue
+        if not f.get("movement_revision_b"):continue
+        now=f["sim_ms"];dt=(now-last)/1000 if last is not None else 0;last=now
+        if not f.get("in_play") or f.get("set_piece") or not 0<dt<=0.1:
+            finish();last_owner=None;last_owned=None;coach_prev=[[-1,-1],[-1,-1]];continue
+        bx,by,bz=f["ball"]["pos"]
+        owners=[p for p in f["players"] if p.get("has_ball")]
+        owner=owners[0] if len(owners)==1 else None
+        for t in range(2):
+            d=teams[t];d["observed_live_seconds"]+=dt
+            st=f["research_stats"][t];side=st["side"]
+            ps=[p for p in f["players"] if p["team"]==t]
+            for j,key in enumerate(("run","press")):
+                who=st.get("coach_"+key,-1)
+                if who>=0:
+                    d["coach_"+key+"_seconds"]+=dt
+                    if coach_prev[t][j]!=who:d["coach_"+key+"_episodes"]+=1
+                    p=next((p for p in ps if p["id"]==who),None)
+                    if p:
+                        if key=="run" and -side*p["vel"][0]>=3:d["coach_run_active_forward_seconds"]+=dt
+                        if key=="press":
+                            dx=bx-p["pos"][0];dy=by-p["pos"][1];dist=math.hypot(dx,dy)
+                            if dist>0.01 and (dx*p["vel"][0]+dy*p["vel"][1])/dist>1:d["coach_press_active_closing_seconds"]+=dt
+                coach_prev[t][j]=who
+            for p in ps:
+                key=(t,p["id"])
+                pr=profiles.setdefault(key,{"team":t,"id":p["id"],"role":p.get("role"),"skill":p.get("skill",[]),
+                    "live_s":0.0,"on_ball_s":0.0,"distance_m":0.0,"forward_offball_s":0.0,"passes":0,"shots":0,"pass_types":Counter()})
+                v=math.hypot(*p["vel"][:2]);pr["live_s"]+=dt;pr["distance_m"]+=v*dt
+                if owner is None:continue
+                if owner["team"]==t and owner["id"]==p["id"]:pr["on_ball_s"]+=dt;continue
+                if owner["team"]==t and not p.get("gk") and math.hypot(p["pos"][0]-bx,p["pos"][1]-by)>=12:
+                    d["far_offball_seconds"]+=dt
+                    if -side*p["vel"][0]>=3 and v>=4:
+                        d["far_forward_seconds"]+=dt;pr["forward_offball_s"]+=dt
+        if owner is None:
+            if chain is not None and now-chain[2]>1800:
+                finish();last_owner=None;last_owned=None
+            continue
+        t=owner["team"];d=teams[t];side=f["research_stats"][t]["side"];x=-side*bx
+        d["possessed_seconds"]+=dt
+        third=x>55/3;box=x>38.5 and abs(by)<=20.16
+        if chain is None or chain[0]!=t:
+            finish()
+            transition=last_owner is not None and last_owner!=t and last_owned is not None and now-last_owned<=1800
+            chain=[t,now,now,x,x,third,box,transition]
+        else:
+            if third and not prev_third:
+                lateral=-side*by
+                d["entries_third"]["left" if lateral>12 else "right" if lateral< -12 else "central"]+=1
+            if box and not prev_box:d["entries_box"]+=1
+            chain[2]=now;chain[4]=max(chain[4],x);chain[5]=chain[5] or third;chain[6]=chain[6] or box
+        prev_third=third;prev_box=box;last_owner=t;last_owned=now
+    finish()
+    ep=directory/"events.tsv"
+    for line in ep.read_text().splitlines() if ep.exists() else ():
+        try:
+            v=line.split("\t")
+            if v[0] in ("pass","shot") and len(v)>=12:events.append((int(v[1]),v[0],int(v[2]),int(v[3]),int(v[4]),*map(float,v[5:12])))
+        except (ValueError,IndexError):continue
+    events.sort();starts=[c[0] for c in spans];counts=[Counter() for _ in spans];unmatched=Counter()
+    for tm,kind,t,pid,fn,x,y,z,vx,vy,vz,side in events:
+        if t not in (0,1):continue
+        d=teams[t];pr=profiles.get((t,pid));advance=-side*x
+        if kind=="pass":
+            typ={4:"short",5:"through_long",6:"high"}.get(fn,"other")
+            d["pass_types"][typ]+=1
+            d["pass_origin"]["attack" if advance>55/3 else "defence" if advance< -55/3 else "middle"]+=1
+            d["pass_direction"]["forward" if -side*vx>1 else "backward" if -side*vx< -1 else "lateral"]+=1
+            if pr:pr["passes"]+=1;pr["pass_types"][typ]+=1
+        else:
+            zone="box_central" if advance>38.5 and abs(y)<=9.16 else "box_wide" if advance>38.5 and abs(y)<=20.16 else "outside_box_attack" if advance>55/3 else "long_range"
+            d["shot_zones"][zone]+=1;d["shot_distance"].append(math.hypot(55-advance,y))
+            if pr:pr["shots"]+=1
+        i=bisect_right(starts,tm)-1
+        if i>=0 and spans[i][2]==t and tm<=spans[i][1]+300:
+            counts[i][kind]+=1
+            if kind=="shot" and spans[i][3] and tm-spans[i][0]<=4000:d["turnover_shots_4s"]+=1
+        else:unmatched[f"{t}_{kind}"]+=1
+    for c,ct in zip(spans,counts):
+        d=teams[c[2]];d["chains_shot"]+=int(ct["shot"]>0);d["chain_passes"].append(ct["pass"])
+    for d in teams:
+        d.pop("open_forward_options_when_owned",None)
+        for k in ("chain_duration","chain_progress","chain_passes","shot_distance"):
+            v=d[k];d[k]={"n":len(v),"mean":mean(v),"median":round(statistics.median(v),3) if v else None}
+        for k,v in list(d.items()):
+            if isinstance(v,float):d[k]=round(v,3)
+    for pr in profiles.values():
+        for k,v in list(pr.items()):
+            if isinstance(v,float):pr[k]=round(v,3)
+    return {"teams":teams,"players":list(profiles.values()),"unmatched_contact_events":dict(unmatched),
+            "definitions":{"chains":"unique possession segments, tolerate <=1.8s loose ball gap, >=0.2s observed; not official possessions",
+                           "entries":"observed boundary transitions while same chain owns ball; sampling proxy",
+                           "coach":"team AI requested run/press assignments and actual movement, not a career manager",
+                           "skills":["technical_shortpass","technical_ballcontrol","technical_dribble","technical_shot","mental_workrate","physical_stamina"],
+                           "distance":"actual simulated seconds, not scaled real football distance",
+                           "causality":"observational player profile; no skill manipulation or randomized coach intervention in this run"}}
 
 def run_case(index,build,out):
     evolution,pair,seed,revision_b=CASES[index]
