@@ -315,3 +315,109 @@ Vector3 ElizaController::GetSupportPosition(const MentalImage* mentalImage,''')
 
 prepare_movement()
 print('Prepared Evolution 1.0.101 Revision B for Android; Original unchanged.')
+
+
+# 1.0.102 candidate: anticipation and short touch charge, Evolution only.
+# No changes to AI movement, ball physics or animation contact solver.
+hc="src/onthepitch/player/controller/humancontroller.cpp"
+hh="src/onthepitch/player/controller/humancontroller.hpp"
+rh="src/onthepitch/horizon_rhythm.hpp"
+m="src/onthepitch/match.cpp"
+edit(rh,"bool HorizonEvolutionEnabled();","class Match;\nclass Player;\nbool HorizonIncomingBall(Match* match, Player* p);\nbool HorizonEvolutionEnabled();")
+edit(hh,"  bool horizonSwipe=false;","  bool horizonSwipe=false;\n  Vector3 horizonPreparedAim=Vector3(0);")
+edit(hc,"HumanController::HumanController(Match* match, IHIDevice* hid)",r'''// Use the engine's ball prediction, not a UI-only possession guess.
+bool HorizonIncomingBall(Match* match, Player* p) {
+  if(!HorizonEvolutionEnabled() || !match || !p || !p->IsActive() ||
+      !match->IsInPlay() || match->IsInSetPiece() || p->HasPossession()) return false;
+  const Vector3 pos=p->GetPosition();
+  const Vector3 b0=match->GetBall()->Predict(0).Get2D();
+  const float gap=(b0-pos).GetLength();
+  if(gap>35.f || gap<0.5f ||
+      match->GetBall()->GetMovement().Get2D().GetLength()<1.8f) return false;
+  if(p->GetTimeNeededToGetToBall_ms()>1600) return false;
+  // Require the designated receiver (or a very near imminent interception)
+  // and a prediction that genuinely approaches the player's reachable space.
+  const bool designated=match->GetDesignatedPossessionPlayer()==p ||
+                         p->GetTeam()->GetDesignatedTeamPossessionPlayer()==p;
+  if(!designated && gap>5.f) return false;
+  float nearest=gap;
+  for(int ms=100;ms<=1400;ms+=100) {
+    const Vector3 expected=pos+p->GetMovement().Get2D()*std::min(ms*0.001f,0.35f);
+    const Vector3 bp=match->GetBall()->Predict(ms);
+    if(bp.coords[2]>2.6f) continue;
+    nearest=std::min(nearest,(bp.Get2D()-expected).GetLength());
+  }
+  return nearest<3.0f && gap-nearest>0.45f;
+}
+static int HorizonChargeLimit(e_ButtonFunction action) {
+  if(action==e_ButtonFunction_Shot) return 450;
+  if(action==e_ButtonFunction_HighPass) return 400;
+  return 300;
+}
+static float HorizonFastGauge(int ms,e_ButtonFunction action) {
+  return std::clamp((ms-20.f)/float(HorizonChargeLimit(action)-20),0.f,1.f);
+}
+HumanController::HumanController(Match* match, IHIDevice* hid)''')
+edit(hc,"  // cancel action buffer\n  if (actionMode == 2",'''  const bool hzAnticipation=HorizonEvolutionEnabled() && hid->GetIdentifier()=="horizon-touch" &&
+      HorizonIncomingBall(match,CastPlayer());
+  // cancel action buffer
+  if (actionMode == 2''')
+edit(hc,"       CastPlayer()->GetTimeNeededToGetToBall_ms() >\n           CastPlayer()->GetTimeNeededToGetToBall_previous_ms() + 700 ||",
+'''       (!hzAnticipation && CastPlayer()->GetTimeNeededToGetToBall_ms() >
+           CastPlayer()->GetTimeNeededToGetToBall_previous_ms() + 700) ||''')
+edit(hc,"      if((!evoShot && !touchCharge) || dispatchedGauge_ms<0) dispatchedGauge_ms = gauge_ms;",
+'''      if(touchCharge) {
+        if(dispatchedGauge_ms<0) {
+          dispatchedGauge_ms=gauge_ms;
+          horizonPreparedAim=inputDirection;
+        }
+        gaugeFactor=HorizonFastGauge(dispatchedGauge_ms,actionButton);
+      } else if((!evoShot && !touchCharge) || dispatchedGauge_ms<0) dispatchedGauge_ms = gauge_ms;''')
+# Lock the prepared aim only for passing/shooting commands; movement remains live.
+p=Path(hc);s=p.read_text()
+start=s.index("      } else if (actionButton == e_ButtonFunction_ShortPass) {")
+end=s.index("  } else if (actionMode == 1) {",start)
+chunk=s[start:end]
+assert chunk.count("command.touchInfo.inputDirection = inputDirection;")==4
+chunk=chunk.replace("command.touchInfo.inputDirection = inputDirection;","command.touchInfo.inputDirection = touchCharge?horizonPreparedAim:inputDirection;")
+p.write_text(s[:start]+chunk+s[end:])
+edit(hc,"  const bool passCallPressed =\n      ShouldCallForPass(",
+'''  const bool hzIncoming=HorizonEvolutionEnabled() && hid->GetIdentifier()=="horizon-touch" &&
+      HorizonIncomingBall(match,CastPlayer());
+  const bool passCallPressed = !hzIncoming &&
+      ShouldCallForPass(''')
+edit(hc,"    if (takingSetPiece || match->GetDesignatedPossessionPlayer() == player) {",
+'''    if (takingSetPiece || hzIncoming || match->GetDesignatedPossessionPlayer() == player) {''')
+edit(hc,"      gauge_ms = clamp(gauge_ms, 10, 1000);",
+'''      gauge_ms = clamp(gauge_ms, 10,
+          HorizonEvolutionEnabled() && hid->GetIdentifier()=="horizon-touch" ?
+              HorizonChargeLimit(actionButton) : 1000);''')
+# Display exactly the same curve the command uses, including committed power.
+p=Path(hc);s=p.read_text()
+start=s.index("  if(HorizonEvolutionEnabled() && hid->GetIdentifier()==\"horizon-touch\" &&\n     actionButton==e_ButtonFunction_Shot) return HorizonRhythm::shotPower")
+end=s.index("\n}\n\nVector3 HumanController::GetDirection()",start)
+old=s[start:end]
+assert "horizonSwipe" in old and "return factor;" in old
+new=r'''  if(HorizonEvolutionEnabled() && hid->GetIdentifier()=="horizon-touch") {
+    const float q=HorizonFastGauge(shownGauge_ms,actionButton);
+    if(actionButton==e_ButtonFunction_Shot) return HorizonRhythm::shotPower(q);
+    if(actionButton==e_ButtonFunction_ShortPass) return clamp(pow(q,horizonSwipe?0.65f:0.7f),0.01f,1.f);
+    if(actionButton==e_ButtonFunction_LongPass) return clamp(pow(q,0.65f),0.01f,1.f);
+    if(actionButton==e_ButtonFunction_HighPass) return clamp(pow(q,0.55f),0.01f,1.f);
+  }
+  float factor = (shownGauge_ms - baseTime_ms) * (1.0f / float(1000 - baseTime_ms));
+  return clamp(factor,0.f,1.f);'''
+p.write_text(s[:start]+new+s[end:])
+# Snapshot aim: avoid changing GetDirection(), which also drives movement.
+edit(hh,"  bool GetHorizonSwipe() const { return horizonSwipe; }",
+'''  bool GetHorizonSwipe() const { return horizonSwipe; }
+  Vector3 GetHorizonPreparedAim() const { return horizonPreparedAim; }
+  bool HasHorizonPreparedAction() const { return actionMode==2 && dispatchedGauge_ms>=0; }''')
+edit(m,"  bool hzSwipe=false;\n  Vector3 hzAim(0);","  bool hzSwipe=false,hzIncoming=false,hzPrepared=false;\n  Vector3 hzAim(0);")
+edit(m,"      auto* hc=gamer->GetHumanController();","      auto* hc=gamer->GetHumanController();\n      hzIncoming=HorizonIncomingBall(this,gamer->GetSelectedPlayer());")
+edit(m,"        hzAim=hc->GetDirection();","        hzPrepared=hc->HasHorizonPreparedAction();\n        hzAim=hzPrepared?hc->GetHorizonPreparedAim():hc->GetDirection();")
+edit(m,r'    << ",\"action_swipe\":" << (hzSwipe?"true":"false")',r'''    << ",\"action_swipe\":" << (hzSwipe?"true":"false")
+    << ",\"anticipation_v\":1"
+    << ",\"touch_incoming\":" << (hzIncoming?"true":"false")
+    << ",\"action_prepared\":" << (hzPrepared?"true":"false")''')
+print("Prepared Anticipation & First Touch candidate; faster touch gauge and incoming action context.")
