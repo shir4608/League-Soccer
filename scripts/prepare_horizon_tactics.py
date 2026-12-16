@@ -2072,3 +2072,133 @@ edit(m,r'    << ",\"feel_gameplay_v\":1"',r'''    << ",\"attack_balance_v\":1"
     })()
     << ",\"feel_gameplay_v\":1"''')
 print("Attacking Intelligence A: carry vs pass, shot quality and animation counters, purposeful runs, compact fatigue.")
+
+
+# Shooting Freedom A: normal shot selection first; bounded alternative
+# body transition only on controlled ground-ball opportunities.
+# Never bypass native height/contact checks, retainer or special states.
+Path("src/onthepitch/horizon_shooting.hpp").write_text(r'''#pragma once
+#include <atomic>
+#include "horizon_rhythm.hpp"
+namespace HorizonShooting {
+enum Metric { Calls, EmptyCrude, NormalContactFail, FallbackTry,
+              FallbackSelected, CloseTouchCandidates, Selected, Count };
+inline std::atomic<unsigned long> counts[2][Count]{};
+inline void note(int t,Metric k) {
+  if(t>=0 && t<2) counts[t][k].fetch_add(1,std::memory_order_relaxed);
+}
+}
+''')
+edit(u,'#include "../../horizon_attack.hpp"','#include "../../horizon_attack.hpp"\n#include "../../horizon_shooting.hpp"')
+edit(m,'#include "horizon_attack.hpp"','#include "horizon_attack.hpp"\n#include "horizon_shooting.hpp"')
+edit(m,"  int feelGameplay=1, attackBalance=1;","  int feelGameplay=1, attackBalance=1, shootingFreedom=1;")
+edit(m,"                          if(in>>attack) attackBalance=attack==1;",r'''                          if(in>>attack) {
+                            attackBalance=attack==1;
+                            int shooting;
+                            if(in>>shooting) shootingFreedom=shooting==1;
+                          }''')
+edit(rh,"bool HorizonAttackBalanceEnabled();","bool HorizonAttackBalanceEnabled();\nbool HorizonShootingFreedomEnabled();")
+edit(m,"bool HorizonAttackBalanceEnabled() {return HorizonFeelGameplayEnabled() && hzTouch.attackBalance;}",r'''bool HorizonAttackBalanceEnabled() {return HorizonFeelGameplayEnabled() && hzTouch.attackBalance;}
+bool HorizonShootingFreedomEnabled() {return HorizonAttackBalanceEnabled() && hzTouch.shootingFreedom;}''')
+edit(u,"  assert(command.desiredDirection.coords[2] == 0.0f);\n\n  // optimizations",r'''  assert(command.desiredDirection.coords[2] == 0.0f);
+  const bool hzShotObserved=HorizonAttackBalanceEnabled() &&
+    command.desiredFunctionType==e_FunctionType_Shot && match->IsInPlay() &&
+    !match->IsInSetPiece();
+  if(hzShotObserved) HorizonShooting::note(team->GetID(),HorizonShooting::Calls);
+  const Vector3 hzBallNow=match->GetBall()->Predict(0);
+  const bool hzShotFreedom=hzShotObserved && HorizonShootingFreedomEnabled() &&
+    CastPlayer()->HasUniquePossession() && match->GetBallRetainer()==nullptr &&
+    currentAnim->anim->GetVariable("incoming_special_state").empty() &&
+    currentAnim->anim->GetVariable("outgoing_special_state").empty() &&
+    hzBallNow.coords[2]<0.40f &&
+    (hzBallNow.Get2D()-player->GetPosition().Get2D()).GetLength()<1.45f;
+  bool hzRelaxedQuery=false;
+
+  // optimizations''')
+edit(u,"  anims->CrudeSelection(dataSet, query);",r'''  anims->CrudeSelection(dataSet, query);
+  if(hzShotObserved && dataSet.empty())
+    HorizonShooting::note(team->GetID(),HorizonShooting::EmptyCrude);
+  if(hzShotFreedom && dataSet.empty()) {
+    // Keep function, incoming velocity, outgoing shot direction,
+    // special/retain state, last-ditch and all contact requirements.
+    query.incomingBodyDirection_ForceLinearity=false;
+    anims->CrudeSelection(dataSet,query);
+    hzRelaxedQuery=true;
+    HorizonShooting::note(team->GetID(),HorizonShooting::FallbackTry);
+  }''')
+# If the ordinary shortlist had no legal contact, try the newly admitted
+# body-transition candidates only. Same physical solver and shot aim.
+edit(u,"  // check if we really want to requeue; if the anim we dug up is actually better than the current",r'''  if(hzShotObserved && selectedAnimID==-1 && !hzRelaxedQuery)
+    HorizonShooting::note(team->GetID(),HorizonShooting::NormalContactFail);
+  if(hzShotFreedom && selectedAnimID==-1 && !hzRelaxedQuery) {
+    query.incomingBodyDirection_ForceLinearity=false;
+    DataSet alternatives;
+    anims->CrudeSelection(alternatives,query);
+    DataSet extra;
+    for(int id:alternatives) {
+      if(std::find(dataSet.begin(),dataSet.end(),id)==dataSet.end()) extra.push_back(id);
+    }
+    if(!extra.empty()) {
+      hzRelaxedQuery=true;
+      HorizonShooting::note(team->GetID(),HorizonShooting::FallbackTry);
+      SetIncomingBodyDirectionSimilarityPredicate(spatialState.relBodyDirectionVec);
+#ifdef dataSetSortable
+      extra.sort([this](int a,int b){return CompareIncomingBodyDirectionSimilarity(a,b);});
+#else
+      std::stable_sort(extra.begin(),extra.end(),
+        [this](int a,int b){return CompareIncomingBodyDirectionSimilarity(a,b);});
+#endif
+      SetIncomingVelocitySimilarityPredicate(spatialState.enumVelocity);
+#ifdef dataSetSortable
+      extra.sort([this](int a,int b){return CompareIncomingVelocitySimilarity(a,b);});
+#else
+      std::stable_sort(extra.begin(),extra.end(),
+        [this](int a,int b){return CompareIncomingVelocitySimilarity(a,b);});
+#endif
+      selectedAnimID=GetBestCheatableAnimID(extra,command.useDesiredMovement,
+          command.desiredDirection,command.desiredVelocityFloat,command.useDesiredLookAt,
+          desiredBodyDirectionRel,positions_tmp,touchFrame_tmp,radiusOffset_tmp,touchPos_tmp,
+          fullActionSmuggle_tmp,actionSmuggle_tmp,rotationSmuggle_tmp,GetHasteFactor(false),
+          localInterruptAnim);
+    }
+  }
+
+  // check if we really want to requeue; if the anim we dug up is actually better than the current''')
+# Count committed selection after the normal requeue gate.
+edit(u,"  // make it so\n\n  if (selectedAnimID != -1) {",r'''  // make it so
+
+  if (selectedAnimID != -1) {
+    if(hzShotObserved) HorizonShooting::note(team->GetID(),HorizonShooting::Selected);
+    if(hzRelaxedQuery) HorizonShooting::note(team->GetID(),HorizonShooting::FallbackSelected);''')
+# Recent *controlled* touches should not suppress a subsequent ground
+# strike as severely as a loose kick. The floor is bounded by the actual
+# predicted foot-ball displacement; no new reach, height, or teleport.
+edit(u,"          radiusFactor *= factor;\n          radiusCheatOffset *= factor;",r'''          if(HorizonShootingFreedomEnabled() && functionType==e_FunctionType_Shot &&
+              match->IsInPlay() && !match->IsInSetPiece() &&
+              CastPlayer()->HasUniquePossession() && match->GetBallRetainer()==nullptr &&
+              CastPlayer()->GetLastTouchType()!=e_TouchType_Intentional_Kicked &&
+              ballPos.coords[2]<0.40f && ballDistanceZ<0.15f &&
+              (ballPos.Get2D()-bodyPos).GetLength()<1.25f &&
+              actionSmuggleVec2D.GetLength()<0.45f && factor<0.52f) {
+            factor=0.52f;
+            HorizonShooting::note(team->GetID(),HorizonShooting::CloseTouchCandidates);
+          }
+          radiusFactor *= factor;
+          radiusCheatOffset *= factor;''')
+edit(m,r'    << ",\"attack_balance_v\":1"',r'''    << ",\"shooting_freedom_v\":1"
+    << ",\"shooting_freedom_active\":" << (HorizonShootingFreedomEnabled()?"true":"false")
+    << ",\"shooting_metrics\":" << ([&]() {
+      std::ostringstream metrics; metrics << '[';
+      for(int t=0;t<2;++t) {
+        if(t) metrics << ',';
+        metrics << '[';
+        for(int k=0;k<HorizonShooting::Count;++k) {
+          if(k) metrics << ',';
+          metrics << HorizonShooting::counts[t][k].load(std::memory_order_relaxed);
+        }
+        metrics << ']';
+      }
+      metrics << ']';return metrics.str();
+    })()
+    << ",\"attack_balance_v\":1"''')
+print("Shooting Freedom A: bounded alternative body transitions, close controlled touch tolerance and rejection-stage counters.")
