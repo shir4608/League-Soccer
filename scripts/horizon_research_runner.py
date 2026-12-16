@@ -129,7 +129,8 @@ def prepare():
       << ",\"possession_ms\":" << d->GetPossessionTime_ms(t)''')
     prepare_intelligence()
     prepare_execution_audit()
-    print("Prepared Research Runner 5.0: read-only action execution trace")
+    prepare_animation_audit()
+    print("Prepared Research Runner 6.0: animation feasibility audit")
 
 
 def prepare_intelligence():
@@ -384,6 +385,76 @@ const bool spatialDebugPilons = false;''')
         hzExecLog("contact",match->GetActualTime_ms(),team->GetID(),CastPlayer()->GetID(),
           currentAnim->originatingCommand,0,touchVec.GetLength(),fullBallDistance,touchableDistance);''')
     print("Execution audit prepared: queue, attempt, rejection, selection, replacement, miss and contact.")
+
+
+def prepare_animation_audit():
+    h="src/onthepitch/player/humanoid/humanoid.cpp"
+    # Thread-local observation context only; no physics or selection changes.
+    edit(h,"std::atomic<unsigned long long> hzExecNext{0};",r'''std::atomic<unsigned long long> hzExecNext{0};
+struct HzAnimTrace {
+  unsigned long long id=0;
+  unsigned int clips=0,touches=0,bounds=0,height=0,radius=0,accepted=0;
+  float bestRatio=1e9f,bestGap=1e9f,bestZ=1e9f,bestFrame=-1;
+  float bestSpeed=0,bestLateral=0,bestRecent=0,bestAngle=0;
+  float radiusRatio=1e9f,lateral=0;
+  unsigned int initial=0,filtered=0;
+  bool retained=false,search=false;
+};
+thread_local HzAnimTrace hzAnim;
+void hzAnimFinish(bool selected) {
+  if(!hzAnim.id) return;
+  const char* dir=std::getenv("HZ_RESEARCH_DIR");
+  if(!dir) return;
+  static thread_local std::ofstream out(std::string(dir)+"/animation_audit.tsv",std::ios::app);
+  out << hzAnim.id << '\t' << selected << '\t' << hzAnim.search << '\t'
+      << hzAnim.initial << '\t' << hzAnim.filtered << '\t' << hzAnim.clips << '\t'
+      << hzAnim.touches << '\t' << hzAnim.bounds << '\t' << hzAnim.height << '\t'
+      << hzAnim.radius << '\t' << hzAnim.accepted << '\t' << hzAnim.retained << '\t'
+      << hzAnim.bestRatio << '\t' << hzAnim.bestGap << '\t' << hzAnim.bestZ << '\t'
+      << hzAnim.bestFrame << '\t' << hzAnim.bestSpeed << '\t' << hzAnim.bestLateral << '\t'
+      << hzAnim.bestRecent << '\t' << hzAnim.bestAngle << std::endl;
+  hzAnim=HzAnimTrace{};
+}''')
+    edit(h,'      found = SelectAnim(command, interruptAnim, preferPassAndShot);',r'''      hzAnim=HzAnimTrace{};
+      hzAnim.id=command.hzExecID;
+      found = SelectAnim(command, interruptAnim, preferPassAndShot);
+      hzAnimFinish(found);''')
+    edit(h,"  anims->CrudeSelection(dataSet, query);","  anims->CrudeSelection(dataSet, query);\n  if(hzAnim.id) hzAnim.initial=dataSet.size();")
+    edit(h,"  int selectedAnimID = -1;","  if(hzAnim.id) hzAnim.filtered=dataSet.size();\n  int selectedAnimID = -1;")
+    edit(h,"  if (adaptedActualBallPos2D.GetDistance(behindCenter) > allowedRadius) {",r'''  if(hzAnim.id) {
+    hzAnim.radiusRatio=adaptedActualBallPos2D.GetDistance(behindCenter)/std::max(allowedRadius,0.00001f);
+    hzAnim.lateral=fabs(animToActualBall.GetRotated2D(Vector3(0,-1,0).GetAngle2D(incomingMovement.GetNormalized(outgoingDirection))).coords[0]);
+  }
+  if (adaptedActualBallPos2D.GetDistance(behindCenter) > allowedRadius) {''')
+    edit(h,"  // never allow touchanims when someone else is holding the ball in his/her hands\n  if (match->GetBallRetainer() != 0 && match->GetBallRetainer() != player)\n    return -1;",r'''  // never allow touchanims when someone else is holding the ball in his/her hands
+  if(hzAnim.id) hzAnim.search=true;
+  if (match->GetBallRetainer() != 0 && match->GetBallRetainer() != player) {
+    if(hzAnim.id) hzAnim.retained=true;
+    return -1;
+  }''')
+    edit(h,"  while (iter != sortedDataSet.end() && found == false) {","  while (iter != sortedDataSet.end() && found == false) {\n    if(hzAnim.id) ++hzAnim.clips;")
+    edit(h,"    while (touchNum < totalTouches && found == false) {","    while (touchNum < totalTouches && found == false) {\n      if(hzAnim.id) ++hzAnim.touches;")
+    edit(h,"          touchNum++;\n          continue;","          if(hzAnim.id) ++hzAnim.bounds;\n          touchNum++;\n          continue;")
+    edit(h,"      if (ballDistanceZ < 0.22f) {",r'''      if(hzAnim.id) {
+        hzAnim.bestZ=std::min(hzAnim.bestZ,ballDistanceZ);
+        if(ballDistanceZ>=0.22f) ++hzAnim.height;
+      }
+      if (ballDistanceZ < 0.22f) {''')
+    edit(h,"        if (bodyBallDistanceAdvantage >= 1.0f || match->GetBallRetainer() == player) {",r'''        if(hzAnim.id) {
+          const bool ok=bodyBallDistanceAdvantage>=1.f || match->GetBallRetainer()==player;
+          if(ok) ++hzAnim.accepted; else ++hzAnim.radius;
+          if(hzAnim.radiusRatio<hzAnim.bestRatio) {
+            hzAnim.bestRatio=hzAnim.radiusRatio;
+            hzAnim.bestGap=actionSmuggleVec2D.GetLength();
+            hzAnim.bestFrame=animTouchFrame;
+            hzAnim.bestSpeed=incomingMovement.GetLength();
+            hzAnim.bestLateral=hzAnim.lateral;
+            hzAnim.bestRecent=lastTouchBias;
+            hzAnim.bestAngle=fabs(predictedAngle);
+          }
+        }
+        if (bodyBallDistanceAdvantage >= 1.0f || match->GetBallRetainer() == player) {''')
+    print("Animation audit: command-level candidate filters and touch feasibility; no policy changes.")
 
 def prepare_movement():
     # Independent candidate switch. No Android or production branch changes.
@@ -723,9 +794,12 @@ def analyse(directory,pair,evolution,seed,revision_b,iq):
             "definitions":{"speed_bins_mps":[0.3,2,6],"defensive_depth":"four deepest after excluding deepest player; role proxy, not exact defensive line","duration":"15 minute active simulation scaled to 90 minute match clock","possession":"single HasUniquePossession player; excludes contested and free ball frames","pressing":"defending players near or moving toward ball, not intent","passing_lanes":"geometric proxy, opponents within 1.5m of line; not actual interception prediction","shots_on_target":"legacy linear projection; contact and goal events audited separately","seeds":"paired initial seeds, scheduling may diverge"}}
     result["ok"]=bool(final and final["match_ms"]>=5400000 and live>=100 and valid>=rows*0.98 and len(intents)==2 and sum(map(sum,intents))>0 and all(t for t in traces))
     result["attack_audit"]=attack_audit(directory)
-    result["runner_version"]="5.0"
+    result["runner_version"]="6.0"
     result["execution_audit"]=execution_audit(directory)
     ex=result["execution_audit"]
+    result["animation_audit"]=animation_audit(directory)
+    aa=result["animation_audit"]
+    result["ok"]=result["ok"] and aa["malformed"]==0 and aa["rows"]==ex["total"]["attempt"]
     result["ok"]=result["ok"] and ex["total"]["queued"]>0 and ex["total"]["contact"]>0 and ex["malformed"]==0 and ex["orphan"]==0
     result["football_iq"]=iq
     result["iq_counts"]=[dict(zip(("opportunity_candidate","progressive_pass_queued","support_improved","quality_shot_prioritized"),v)) for v in (last or {}).get("iq_counts",[])]
@@ -739,6 +813,74 @@ def analyse(directory,pair,evolution,seed,revision_b,iq):
     return result
 
 
+
+
+def animation_audit(directory):
+    from collections import Counter,defaultdict
+    p=directory/"animation_audit.tsv"
+    kinds={}
+    with (directory/"execution.tsv").open() as f:
+        for line in f:
+            v=line.rstrip("\n").split("\t")
+            if len(v)==10 and v[0]=="queue":
+                kinds[int(v[4])]=(int(v[5]),float(v[9])!=0)
+    groups=defaultdict(list)
+    malformed=0
+    seen=set()
+    for line in p.open() if p.exists() else ():
+        try:
+            v=line.rstrip("\n").split("\t")
+            if len(v)!=20:raise ValueError("columns")
+            uid=int(v[0])
+            if uid in seen or uid not in kinds:raise ValueError("id")
+            seen.add(uid)
+            a=list(map(int,v[1:12]));b=list(map(float,v[12:]))
+            kind,setpiece=kinds[uid]
+            groups["all"].append((a,b))
+            groups["set_pieces" if setpiece else {1:"short_pass",2:"through_pass",3:"high_pass",4:"attack_shot",5:"clearance"}[kind]].append((a,b))
+        except (ValueError,KeyError):malformed+=1
+    def dist(v):
+        if not v:return {"n":0,"median":None,"p90":None}
+        v=sorted(v)
+        return {"n":len(v),"median":round(statistics.median(v),4),"p90":round(v[math.ceil(len(v)*.9)-1],4)}
+    def summary(rows):
+        c=Counter();values=defaultdict(list);speed=defaultdict(Counter);recent=defaultdict(Counter)
+        for a,b in rows:
+            selected,search,initial,filtered,clips,touches,bounds,height,radius,accepted,retained=a
+            ratio,gap,z,frame,vel,lateral,last,angle=b
+            c["attempts"]+=1;c["selected"]+=selected
+            for name,n in zip(("clips","touches","out_of_bounds","height_denied","radius_denied","touch_accepted"),(clips,touches,bounds,height,radius,accepted)):c[name]+=n
+            if selected:reason="selected"
+            elif retained:reason="ball_retained_by_other"
+            elif not search:reason="before_touch_search"
+            elif not clips:reason="no_candidates"
+            elif accepted:reason="post_search_rejection"
+            elif radius:reason="horizontal_reach"
+            elif height:reason="height_only_or_bounds"
+            elif bounds:reason="bounds_only"
+            else:reason="no_touch_frames"
+            c[reason]+=1
+            if search:
+                values["initial_candidates"].append(initial);values["filtered_candidates"].append(filtered)
+            if ratio<1e8:
+                k="selected" if selected else "rejected"
+                for name,val in zip(("ratio","gap_m","touch_frame_ms","speed_mps","lateral_m","recent_touch_bias","outgoing_angle_rad"),(ratio,gap,frame*10,vel,lateral,last,angle)):values[k+"_"+name].append(val)
+                speed["0-2" if vel<2 else "2-4" if vel<4 else "4-6" if vel<6 else "6+" ][k]+=1
+                recent["0-.25" if last<.25 else ".25-.5" if last<.5 else ".5-.75" if last<.75 else ".75-1"][k]+=1
+                if not selected:
+                    for threshold in (1.05,1.1,1.2,1.5,2.0):
+                        c["near_miss_ratio_le_"+str(threshold)]+=int(ratio<=threshold)
+            if z<1e8:values["min_adjusted_height_gap_m"].append(z)
+        return {"counts":dict(c),"distributions":{k:dist(v) for k,v in values.items()},"best_candidate_speed_bins":{k:dict(v) for k,v in speed.items()},"best_candidate_recent_touch_bins":{k:dict(v) for k,v in recent.items()}}
+    return {"groups":{k:summary(v) for k,v in groups.items()},"malformed":malformed,"rows":len(seen),
+            "definitions":{"candidate":"existing animation/touch checked in normal order, stops on first feasible result",
+            "ratio":"deformed horizontal distance divided by existing allowed radius; <=1 passes",
+            "near_miss":"counterfactual margin only; does not predict actual success if limits changed",
+            "height":"adjusted engine height gap after modifiers, not raw height",
+            "best_candidate":"lowest ratio among height-qualified frames actually tested; speed and recent-touch association not causal",
+            "before_touch_search":"early guards or crude animation filtering; see execution_audit for exact branches",
+            "lateral":"deformed lateral component; not raw world displacement",
+            "outgoing_angle":"absolute adapted outgoing animation angle relative to current body frame"}}
 
 def execution_audit(directory):
     from collections import Counter, defaultdict
