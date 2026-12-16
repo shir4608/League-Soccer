@@ -127,7 +127,164 @@ def prepare():
          r'''      << ",\"coach_run\":" << (GetTeam(t)->GetController()->GetEndApplyAttackingRun_ms()>GetActualTime_ms() && GetTeam(t)->GetController()->GetAttackingRunPlayer()?GetTeam(t)->GetController()->GetAttackingRunPlayer()->GetID():-1)
       << ",\"coach_press\":" << (GetTeam(t)->GetController()->GetEndApplyTeamPressure_ms()>GetActualTime_ms() && GetTeam(t)->GetController()->GetTeamPressurePlayer()?GetTeam(t)->GetController()->GetTeamPressurePlayer()->GetID():-1)
       << ",\"possession_ms\":" << d->GetPossessionTime_ms(t)''')
-    print("Prepared Research Runner 3.0: attacking variety, tactical matchups, coach orders and individual profiles")
+    prepare_intelligence()
+    print("Prepared Research Runner 4.0: Football Intelligence paired baseline and candidate")
+
+
+def prepare_intelligence():
+    # Research only: candidate is explicitly gated, baseline retains identical
+    # command priorities, tactics, database, and movement. No human controller edits.
+    el="src/onthepitch/player/controller/elizacontroller.cpp"
+    m="src/onthepitch/match.cpp"
+    header=r'''#pragma once
+#include "horizon_rhythm.hpp"
+#include <algorithm>
+#include <atomic>
+#include <cmath>
+#include <cstdlib>
+namespace HorizonIQ {
+enum Metric { OpportunityCandidate, ProgressivePassQueued, SupportImproved, QualityShotPrioritized, Count };
+inline std::atomic<unsigned long> counts[2][Count]{};
+inline bool enabled() {
+  const char* v=std::getenv("HZ_FOOTBALL_IQ");
+  return HorizonEvolutionEnabled() && v && v[0]=='1';
+}
+inline float unit(float x) { return std::clamp(x,0.f,1.f); }
+inline void note(int t,Metric k) { if(t>=0 && t<2) counts[t][k].fetch_add(1,std::memory_order_relaxed); }
+// A geometric estimate, not a new physics or interception model.
+inline float lane(float ax,float ay,float bx,float by,float ox,float oy) {
+  const float dx=bx-ax,dy=by-ay,d2=dx*dx+dy*dy;
+  if(d2<1.f) return 0.f;
+  const float u=((ox-ax)*dx+(oy-ay)*dy)/d2;
+  if(u<0.10f || u>1.f) return 1.f;
+  return unit(std::hypot(ox-ax-u*dx,oy-ay-u*dy)/3.5f);
+}
+}
+'''
+    (ROOT/"src/onthepitch/horizon_iq.hpp").write_text(header)
+    edit(el,'#include "../../horizon_movement.hpp"','#include "../../horizon_movement.hpp"\n#include "../../horizon_iq.hpp"')
+    edit(m,'#include "horizon_movement.hpp"','#include "horizon_movement.hpp"\n#include "horizon_iq.hpp"')
+    edit("src/gamedefines.hpp","  bool hzContinuous=false;","  bool hzContinuous=false;\n  bool hzResearchClearance=false;")
+    # A shot-shaped emergency clearance remains legal but is identified in both variants.
+    edit(el,"  command.desiredFunctionType = e_FunctionType_Shot;\n  command.touchInfo.inputPower = 0.6f;",
+         "  command.desiredFunctionType = e_FunctionType_Shot;\n  command.hzResearchClearance=true;\n  command.touchInfo.inputPower = 0.6f;")
+    edit(el,"  command.desiredFunctionType = e_FunctionType_LongPass;\n  command.touchInfo.inputPower = 0.8f;",
+         "  command.desiredFunctionType = e_FunctionType_LongPass;\n  command.hzResearchClearance=false;\n  command.touchInfo.inputPower = 0.8f;")
+    # The contact logging anchor appears twice (pass, shot).
+    p=ROOT/"src/onthepitch/player/humanoid/humanoid.cpp"
+    z=p.read_text()
+    a=r"             << '\t' << team->GetSide() << '\n';"
+    assert z.count(a)==2,(a,z.count(a))
+    p.write_text(z.replace(a,r"             << '\t' << team->GetSide() << '\t' << (currentAnim->originatingCommand.hzResearchClearance?1:0) << '\n';"))
+    # Use existing vision, attacking positioning and tactical instructions.
+    # Allow a promising forward runner to enter the original pass evaluator,
+    # but require its existing interception-odds test before a score bonus.
+    edit(el,"      if (progressiveCandidate || supportCandidate || recycle) {",r'''      const bool iq=HorizonIQ::enabled() && evo && match->IsInPlay() && !match->IsInSetPiece();
+      const float vision=CastPlayer()->GetStat("mental_vision");
+      const float forwardSpeed=mates.at(i)->GetMovement().coords[0]*-team->GetSide();
+      const float receiverSkill=mates.at(i)->GetStat("mental_offensivepositioning");
+      const float predictedAdvance=advance+std::clamp(forwardSpeed,0.f,7.f)*0.55f;
+      const float offside=iq?AI_GetOffsideLine(match,_mentalImage,abs(team->GetID()-1)):0.f;
+      const bool onside=mates.at(i)->GetPosition().coords[0]*-team->GetSide()<=
+         std::max(0.f,std::max(offside*-team->GetSide(),player->GetPosition().coords[0]*-team->GetSide()))-0.15f;
+      const bool iqRun=iq && onside && mates.at(i)->GetFormationEntry().role!=e_PlayerRole_GK &&
+          advance>2.f && predictedAdvance>7.f && distance<34.f && forwardSpeed>1.8f &&
+          mateSit.spaceRating>0.35f && vision>0.25f;
+      if(iqRun) HorizonIQ::note(tid,HorizonIQ::OpportunityCandidate);
+      if (progressiveCandidate || supportCandidate || recycle || iqRun) {''')
+    edit(el,"        float totalRating = mateRating.tacticalDiffRating * tacticalDiffWeight +",r'''        if(iqRun && mateRating.passRating>0.43f) {
+          const float direct=orders?HorizonTeamOrder(tid,HorizonTactics::Directness)/4.f:0.5f;
+          mateRating.supportRating+=0.40f*(0.45f+0.55f*vision)*
+              (0.6f+0.4f*receiverSkill)*(0.65f+0.35f*direct)*
+              HorizonIQ::unit(predictedAdvance/20.f)*mateRating.passRating;
+        }
+        float totalRating = mateRating.tacticalDiffRating * tacticalDiffWeight +''')
+    # Record where the normal pass is queued. A clear close shot can be tried
+    # first, while original panic clearance priority remains untouched.
+    edit(el,"  if (bestMateRating.player != 0) {\n    _AddPass(commandQueue, bestMateRating.player, bestMateRating.passType);\n  }",r'''  const size_t iqAttackStart=commandQueue.size();
+  if (bestMateRating.player != 0) {
+    _AddPass(commandQueue, bestMateRating.player, bestMateRating.passType);
+    if(HorizonIQ::enabled() && evo && (bestMateRating.player->GetPosition()-player->GetPosition()).coords[0]*-team->GetSide()>7.f)
+      HorizonIQ::note(tid,HorizonIQ::ProgressivePassQueued);
+  }''')
+    edit(el,"      commandQueue.push_back(command);\n    }\n  }\n\n  e_Velocity enumVelocity",r'''      const float actualGoalDistance=(Vector3(pitchHalfW*-team->GetSide(),0,0)-player->GetPosition()).GetLength();
+      const float shotSkill=player->GetStat("technical_shot");
+      const float central=HorizonIQ::unit(1.f-fabs(player->GetPosition().coords[1])/19.f);
+      const float quality=odds*(0.55f+0.45f*central)*(0.7f+0.3f*shotSkill);
+      const float passAlternative=bestMateRating.player?bestMateRating.passRating:0.f;
+      const bool preferShot=HorizonIQ::enabled() && evo && match->IsInPlay() && !match->IsInSetPiece() &&
+          actualGoalDistance<19.f && quality>0.49f && quality+0.18f>passAlternative &&
+          player->GetPosition().coords[0]*-team->GetSide()>pitchHalfW-19.f;
+      if(preferShot) {
+        commandQueue.insert(commandQueue.begin()+iqAttackStart,command);
+        HorizonIQ::note(tid,HorizonIQ::QualityShotPrioritized);
+      } else commandQueue.push_back(command);
+    }
+  }
+
+  e_Velocity enumVelocity''')
+    # Add a bounded local support search to one existing forward-support role,
+    # not a team-wide swarm. The original position and offside clamp remain.
+    edit(el,"  float margin = 0.08f;\n  if (forceNoOffside)",r'''  if(HorizonIQ::enabled() && match->IsInPlay() && !match->IsInSetPiece() &&
+      team->GetController()->HasHorizonRhythmPossession() &&
+      player==team->GetController()->GetForwardSupportPlayer() &&
+      player!=designatedPlayer && !CastPlayer()->HasPossession() && !makeRun &&
+      dynamicMindSet>0.45f && ballDistance>8.f && ballDistance<32.f) {
+    const float skill=CastPlayer()->GetStat("mental_offensivepositioning");
+    const float direction=-team->GetSide();
+    const float width=HorizonTeamPreset(team->GetID())>=0?
+        HorizonTeamOrder(team->GetID(),HorizonTactics::Width)/4.f:0.5f;
+    std::vector<PlayerImage> enemies;
+    mentalImage->GetTeamPlayerImages(abs(team->GetID()-1),-1,enemies);
+    std::vector<PlayerImage> friends;
+    mentalImage->GetTeamPlayerImages(team->GetID(),player->GetID(),friends);
+    auto evaluate=[&](const Vector3& q) {
+      if(fabs(q.coords[1])>pitchHalfH-1.f || q.coords[0]*direction>pitchHalfW-1.f ||
+          q.coords[0]*direction>std::max(0.f,std::max(offsideX*direction,mainManPos.coords[0]*direction))-0.75f)
+        return -10.f;
+      float free=1.f,lane=1.f,spacing=1.f;
+      for(const auto& op:enemies) {
+        const auto r=op.position+op.movement*0.25f;
+        free=std::min(free,HorizonIQ::unit((r-q).Get2D().GetLength()/5.f));
+        lane=std::min(lane,HorizonIQ::lane(mainManPos.coords[0],mainManPos.coords[1],
+          q.coords[0],q.coords[1],r.coords[0],r.coords[1]));
+      }
+      for(const auto& mate:friends)
+        spacing=std::min(spacing,HorizonIQ::unit((mate.position-q).Get2D().GetLength()/6.f));
+      const float advance=(q.coords[0]-currentPos.coords[0])*direction;
+      const float drift=(q-forceFieldPosition).GetLength();
+      const float widthBias=(2.f*width-1.f)*fabs(q.coords[1])/pitchHalfH;
+      return 0.34f*free+0.32f*lane+0.18f*spacing+0.16f*HorizonIQ::unit(advance/8.f)
+          +0.07f*widthBias-0.022f*drift;
+    };
+    Vector3 best=forceFieldPosition;
+    const float oldScore=evaluate(best);
+    float bestScore=oldScore;
+    for(float x:{0.f,2.5f,5.f}) for(float y:{-3.f,0.f,3.f}) {
+      Vector3 q=forceFieldPosition+Vector3(direction*x,y,0);
+      const float score=evaluate(q);
+      if(score>bestScore){bestScore=score;best=q;}
+    }
+    if(bestScore>oldScore+0.08f && bestScore>0.36f) {
+      forceFieldPosition=forceFieldPosition+(best-forceFieldPosition)*(0.45f+0.45f*skill);
+      HorizonIQ::note(team->GetID(),HorizonIQ::SupportImproved);
+    }
+  }
+  float margin = 0.08f;
+  if (forceNoOffside)''')
+    edit(m,r'    << ",\"controls_v\":1"',r'''    << ",\"football_iq\":" << (HorizonIQ::enabled()?"true":"false")
+    << ",\"controls_v\":1"''')
+    edit(m,r'  o << "],\"research_stats\":[";',r'''  o << "],\"iq_counts\":[";
+  for(int t=0;t<2;++t) {
+    if(t) o << ',';
+    o << '[';
+    for(int k=0;k<HorizonIQ::Count;++k) {
+      if(k) o << ',';
+      o << HorizonIQ::counts[t][k].load(std::memory_order_relaxed);
+    }
+    o << ']';
+  }
+  o << "],\"research_stats\":[";''')
 
 def prepare_movement():
     # Independent candidate switch. No Android or production branch changes.
@@ -309,11 +466,11 @@ Vector3 ElizaController::GetSupportPosition(const MentalImage* mentalImage,''')
       }''')
 
 # Matched side swaps, all with validated Revision B. Keep real database players.
-PAIRS=[((0,0),5101),((0,0),5102),((1,10),5201),((10,1),5201),((3,6),5202),((6,3),5202),((8,2),5203),((2,8),5203),((4,9),5204),((9,4),5204)]
-CASES=[(True,pair,seed,True) for pair,seed in PAIRS]
+PAIRS=[((0,0),6101),((1,10),6201),((10,1),6201),((8,2),6202),((2,8),6202)]
+CASES=[(True,pair,seed,True,iq) for iq in (False,True) for pair,seed in PAIRS]
 NAMES=["Balanced","Wing Play","Gegenpress","Tiki-Taka","Vertical Tiki-Taka","Control Possession","Route One","Fluid Counter Attack","Direct Counter Attack","Catenaccio","Park the Bus"]
 def mean(v): return round(statistics.fmean(v),4) if v else None
-def analyse(directory,pair,evolution,seed,revision_b):
+def analyse(directory,pair,evolution,seed,revision_b,iq):
     path=directory/"frames.jsonl"
     rows=0; live=0; mismatch=0; last=None; valid=0
     metrics=[{},{}]
@@ -327,7 +484,7 @@ def analyse(directory,pair,evolution,seed,revision_b):
         except (ValueError,UnicodeError):
             malformed+=1; continue
         rows+=1; last=f
-        if bool(f.get("evolution_active"))!=evolution or f.get("tactic_presets")!=list(pair) or f.get("movement_101") is not True or f.get("movement_revision_b") is not revision_b:
+        if bool(f.get("evolution_active"))!=evolution or f.get("tactic_presets")!=list(pair) or f.get("movement_101") is not True or f.get("movement_revision_b") is not revision_b or f.get("football_iq") is not iq:
             mismatch+=1; continue
         valid+=1
         now=f["sim_ms"]
@@ -467,7 +624,10 @@ def analyse(directory,pair,evolution,seed,revision_b):
             "definitions":{"speed_bins_mps":[0.3,2,6],"defensive_depth":"four deepest after excluding deepest player; role proxy, not exact defensive line","duration":"15 minute active simulation scaled to 90 minute match clock","possession":"single HasUniquePossession player; excludes contested and free ball frames","pressing":"defending players near or moving toward ball, not intent","passing_lanes":"geometric proxy, opponents within 1.5m of line; not actual interception prediction","shots_on_target":"legacy linear projection; contact and goal events audited separately","seeds":"paired initial seeds, scheduling may diverge"}}
     result["ok"]=bool(final and final["match_ms"]>=5400000 and live>=100 and valid>=rows*0.98 and len(intents)==2 and sum(map(sum,intents))>0 and all(t for t in traces))
     result["attack_audit"]=attack_audit(directory)
-    result["runner_version"]="3.0"
+    result["runner_version"]="4.0"
+    result["football_iq"]=iq
+    result["iq_counts"]=[dict(zip(("opportunity_candidate","progressive_pass_queued","support_improved","quality_shot_prioritized"),v)) for v in (last or {}).get("iq_counts",[])]
+    result["ok"]=result["ok"] and len(result["iq_counts"])==2
     result["ok"]=result["ok"] and bool(result["attack_audit"]["players"]) and all(len(p["skill"])==6 for p in result["attack_audit"]["players"])
     (directory/"report.json").write_text(json.dumps(result,indent=2))
     if path.exists():
@@ -561,6 +721,18 @@ def attack_audit(directory):
             if v[0] in ("pass","shot") and len(v)>=12:events.append((int(v[1]),v[0],int(v[2]),int(v[3]),int(v[4]),*map(float,v[5:12])))
         except (ValueError,IndexError):continue
     events.sort();starts=[c[0] for c in spans];counts=[Counter() for _ in spans];unmatched=Counter()
+    # Independently classify shot-shaped panic clearances using originating command.
+    for d in teams:
+        d["panic_clearance_shots"]=0; d["attacking_shots"]=0; d["attacking_box_shots"]=0
+    for line in ep.read_text().splitlines() if ep.exists() else ():
+        v=line.split("\t")
+        if len(v)<13 or v[0]!="shot":continue
+        t=int(v[2]);x=float(v[5]);y=float(v[6]);side=float(v[11])
+        if t not in (0,1):continue
+        if int(v[12]):teams[t]["panic_clearance_shots"]+=1
+        else:
+            teams[t]["attacking_shots"]+=1
+            teams[t]["attacking_box_shots"]+=int(-side*x>38.5 and abs(y)<=20.16)
     for tm,kind,t,pid,fn,x,y,z,vx,vy,vz,side in events:
         if t not in (0,1):continue
         d=teams[t];pr=profiles.get((t,pid));advance=-side*x
@@ -599,7 +771,7 @@ def attack_audit(directory):
                            "causality":"observational player profile; no skill manipulation or randomized coach intervention in this run"}}
 
 def run_case(index,build,out):
-    evolution,pair,seed,revision_b=CASES[index]
+    evolution,pair,seed,revision_b,iq=CASES[index]
     directory=(out/f"match-{index+1:02}").resolve(); directory.mkdir(parents=True,exist_ok=True)
     # CPU mode 0; original toggle or Evolution; real parser for tactics.
     (directory/"horizon_touch.txt").write_text(f"1 0 0 0 0 {int(evolution)} 0 0.75 {pair[0]} {pair[1]}\n")
@@ -613,7 +785,7 @@ def run_case(index,build,out):
             if src.is_dir(): shutil.copytree(src,dst)
             else: shutil.copy2(src,dst)
         else: dst.symlink_to(src,target_is_directory=True)
-    env=dict(os.environ,HZ_RESEARCH_DIR=str(directory),HZ_RESEARCH_SEED=str(seed),HZ_MOVEMENT_101="1",HZ_MOVEMENT_REV_B=str(int(revision_b)),SDL_VIDEODRIVER="dummy",SDL_AUDIODRIVER="dummy",ALSOFT_DRIVERS="null")
+    env=dict(os.environ,HZ_RESEARCH_DIR=str(directory),HZ_RESEARCH_SEED=str(seed),HZ_MOVEMENT_101="1",HZ_MOVEMENT_REV_B=str(int(revision_b)),HZ_FOOTBALL_IQ=str(int(iq)),SDL_VIDEODRIVER="dummy",SDL_AUDIODRIVER="dummy",ALSOFT_DRIVERS="null")
     with (directory/"engine.log").open("w") as log:
         p=subprocess.Popen([str(build/"main")],cwd=directory,env=env,stdout=log,stderr=subprocess.STDOUT)
         deadline=time.monotonic()+2400
@@ -626,7 +798,7 @@ def run_case(index,build,out):
                 p.terminate()
                 try: p.wait(timeout=10)
                 except subprocess.TimeoutExpired: p.kill(); p.wait()
-    r=analyse(directory,pair,evolution,seed,revision_b)
+    r=analyse(directory,pair,evolution,seed,revision_b,iq)
     for name in ("media","locale","data","databases","football.config"):
         dst=directory/name
         if dst.is_symlink() or dst.is_file(): dst.unlink()
