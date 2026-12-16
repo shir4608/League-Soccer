@@ -2115,7 +2115,7 @@ edit(u,"  assert(command.desiredDirection.coords[2] == 0.0f);\n\n  // optimizati
   bool hzRelaxedQuery=false;
 
   // optimizations''')
-edit(u,"  anims->CrudeSelection(dataSet, query);",r'''  anims->CrudeSelection(dataSet, query);
+edit(u,"  anims->CrudeSelection(dataSet, query);\n  // if (command.desiredFunctionType == e_FunctionType_Special)",r'''  anims->CrudeSelection(dataSet, query);
   if(hzShotObserved && dataSet.empty())
     HorizonShooting::note(team->GetID(),HorizonShooting::EmptyCrude);
   if(hzShotFreedom && dataSet.empty()) {
@@ -2125,7 +2125,8 @@ edit(u,"  anims->CrudeSelection(dataSet, query);",r'''  anims->CrudeSelection(da
     anims->CrudeSelection(dataSet,query);
     hzRelaxedQuery=true;
     HorizonShooting::note(team->GetID(),HorizonShooting::FallbackTry);
-  }''')
+  }
+  // if (command.desiredFunctionType == e_FunctionType_Special)''')
 # If the ordinary shortlist had no legal contact, try the newly admitted
 # body-transition candidates only. Same physical solver and shot aim.
 edit(u,"  // check if we really want to requeue; if the anim we dug up is actually better than the current",r'''  if(hzShotObserved && selectedAnimID==-1 && !hzRelaxedQuery)
