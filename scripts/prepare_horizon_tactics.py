@@ -896,3 +896,125 @@ edit(m,r'    << ",\"team_switch_v\":1"',r'''    << ",\"team_switch_v\":1"
     << ",\"defense_lab_values\":[" << hzTouch.defenseValues[0] << ',' << hzTouch.defenseValues[1]
        << ',' << hzTouch.defenseValues[2] << ',' << hzTouch.defenseValues[3] << ']' ''')
 print("Defensive Intelligence A: isolated away-side pressure lab, four live settings; no global difficulty or contact changes.")
+
+
+# Football Playground A: same native match, fixed starts, no substitute physics.
+# The optional packet tail is mode (0 match, 1 free, 2 duel, 3 finishing), reset counter.
+edit(m,"  int defenseLab=0;",r'''  int playgroundMode=0;
+  long long playgroundReset=0;
+  int defenseLab=0;''')
+edit(m,"                defenseValues[3]=std::clamp(containment,100,300);",r'''                defenseValues[3]=std::clamp(containment,100,300);
+                int pg; long long reset;
+                if(in>>pg>>reset && reset>=0) {
+                  playgroundMode=std::clamp(pg,0,3);
+                  playgroundReset=reset;
+                }''')
+edit(m,"void Match::Process() {",r'''
+namespace {
+Match* hzPlayMatch=nullptr;
+int hzPlayMode=0, hzPlayAttacker=-1, hzPlayOpponent=-1;
+long long hzPlayAck=-1;
+std::vector<std::pair<Player*,Vector3>> hzPlaySaved;
+Vector3 hzPlaySavedBall(0);
+}
+bool HorizonPlaygroundActive() { return hzPlayMode!=0; }
+bool HorizonPlaygroundFrozen(Player* p) {
+  if(!HorizonPlaygroundActive()) return false;
+  return p->GetTeamID()==0 ? p->GetID()!=hzPlayAttacker : p->GetID()!=hzPlayOpponent;
+}
+void HorizonPlaygroundTick(Match* match) {
+  if(!std::getenv("FOOTBALL_EMBEDDED")) return;
+  if(hzPlayMatch!=match) {
+    hzPlayMatch=match; hzPlayMode=0; hzPlayAck=-1; hzPlaySaved.clear();
+  }
+  const int requested=hzTouch.mode==1 ? hzTouch.playgroundMode : 0;
+  if(requested==0) {
+    if(hzPlayMode) {
+      hzPlayMode=0;
+      match->ResetSituation(hzPlaySavedBall);
+      for(auto& row:hzPlaySaved)
+        if(row.first->IsActive()) row.first->ResetPosition(row.second,hzPlaySavedBall);
+      match->GetBall()->SetPosition(hzPlaySavedBall);
+      match->GetBall()->SetMomentum(Vector3(0));
+      match->StopSetPiece(); match->StartPlay();
+      hzPlaySaved.clear();
+    }
+    hzPlayAck=hzTouch.playgroundReset;
+    return;
+  }
+  if(!match->IsInPlay() || match->IsInSetPiece() || match->GetPause()) return;
+  if(hzPlayMode==requested && hzPlayAck==hzTouch.playgroundReset) return;
+  auto* home=match->GetTeam(0);
+  auto* away=match->GetTeam(1);
+  auto* striker=home->GetPlayer(hzStriker);
+  if(!striker || !striker->IsActive()) return;
+  std::vector<Player*> h,a;
+  home->GetActivePlayers(h); away->GetActivePlayers(a);
+  Player* opponent=nullptr;
+  if(requested==2) {
+    for(auto* p:a) if(p->GetFormationEntry().role!=e_PlayerRole_GK) { opponent=p; break; }
+  } else if(requested==3) opponent=away->GetGoalie();
+  if(requested!=1 && (!opponent || !opponent->IsActive())) return;
+  if(hzPlayMode==0) {
+    hzPlaySaved.clear();
+    for(auto* p:h) hzPlaySaved.emplace_back(p,p->GetPosition());
+    for(auto* p:a) hzPlaySaved.emplace_back(p,p->GetPosition());
+    hzPlaySavedBall=match->GetBall()->Predict(0).Get2D();
+  }
+  hzPlayAttacker=striker->GetID();
+  hzPlayOpponent=opponent?opponent->GetID():-1;
+  hzPlayMode=requested;
+  const float sign=-home->GetSide();
+  const Vector3 start((requested==3?34.f:0.f)*sign,0,0);
+  const Vector3 ball=start+Vector3(.75f*sign,0,0);
+  const Vector3 goal(pitchHalfW*sign,0,0);
+  match->ResetSituation(ball);
+  int slot=0;
+  for(auto* p:h) {
+    if(p==striker) p->ResetPosition(start,goal);
+    else p->ResetPosition(Vector3(-43.f+4.f*slot++,pitchHalfH+9.f,0),ball);
+  }
+  slot=0;
+  for(auto* p:a) {
+    if(p==opponent) {
+      const Vector3 at((requested==3?pitchHalfW-1.5f:7.f)*sign,0,0);
+      p->ResetPosition(at,start);
+    } else p->ResetPosition(Vector3(-43.f+4.f*slot++,-pitchHalfH-9.f,0),ball);
+  }
+  match->GetBall()->SetPosition(ball);
+  match->GetBall()->SetMomentum(Vector3(0));
+  match->StopSetPiece(); match->StartPlay();
+  hzPlayAck=hzTouch.playgroundReset;
+}
+void Match::Process() {''')
+edit(m,"  HorizonTouchTick(this);","  HorizonTouchTick(this);\n  HorizonPlaygroundTick(this);")
+# Keep match time, goal bookkeeping and referee stoppages out of the drills.
+edit(m,"    referee->Process();","    if(!HorizonPlaygroundActive()) referee->Process();")
+edit(m,"    if (IsInPlay() && !IsInSetPiece()) {\n      matchTimeExact_ms +=","    if (!HorizonPlaygroundActive() && IsInPlay() && !IsInSetPiece()) {\n      matchTimeExact_ms +=")
+edit(m,"    bool t1goal = CheckForGoal(teams[0]->GetSide());\n    bool t2goal = CheckForGoal(teams[1]->GetSide());",r'''    bool t1goal = !HorizonPlaygroundActive() && CheckForGoal(teams[0]->GetSide());
+    bool t2goal = !HorizonPlaygroundActive() && CheckForGoal(teams[1]->GetSide());''')
+edit(m,"    if (GetReferee()->GetBuffer().active == true &&","    if (!HorizonPlaygroundActive() && GetReferee()->GetBuffer().active == true &&")
+edit(m,"  GetTeam(1)->GetActivePlayers(players);",r'''  GetTeam(1)->GetActivePlayers(players);
+  if(HorizonPlaygroundActive())
+    players.erase(std::remove_if(players.begin(),players.end(),HorizonPlaygroundFrozen),players.end());''',expected=2)
+pp="src/onthepitch/player/player.cpp"
+edit(pp,"void Player::Process() {",r'''bool HorizonPlaygroundFrozen(Player* p);
+void Player::Process() {
+  if(HorizonPlaygroundFrozen(this)) return;''')
+edit(pp,"void Player::UpdatePossessionStats(bool onInterval) {",r'''bool HorizonPlaygroundFrozen(Player* p);
+void Player::UpdatePossessionStats(bool onInterval) {
+  if(HorizonPlaygroundFrozen(this)) {
+    hasPossession=false; hasBestPossession=false; hasUniquePossession=false;
+    timeNeededToGetToBall_ms=99999; timeNeededToGetToBall_optimistic_ms=99999;
+    return;
+  }''')
+edit("src/onthepitch/referee.cpp","void Referee::TripNotice(Player* tripee, Player* tripper, int tackleType) {",r'''bool HorizonPlaygroundActive();
+void Referee::TripNotice(Player* tripee, Player* tripper, int tackleType) {
+  if(HorizonPlaygroundActive()) return;''')
+edit(m,r'    << ",\"defense_lab_v\":1"',r'''    << ",\"playground_v\":1"
+    << ",\"playground_mode\":" << hzPlayMode
+    << ",\"playground_ack\":" << hzPlayAck
+    << ",\"playground_attacker\":" << hzPlayAttacker
+    << ",\"playground_opponent\":" << hzPlayOpponent
+    << ",\"defense_lab_v\":1"''')
+print("Football Playground A: opt-in real native match drills, parked non-participants, reset acknowledgement.")
