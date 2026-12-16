@@ -1379,3 +1379,226 @@ edit(m,r'    << ",\"fluid_v\":1"',r'''    << ",\"fluid_v\":1"
     << ",\"fluid_flow_selected\":" << HorizonFluidFlowSelections()
     << ",\"fluid_flow_select_us\":" << HorizonFluidFlowSelectUs()''')
 print("Fluid II A: exact preindexed animation shortlist, bounded early transitions, post-kick input and native timing.")
+
+
+# Fluid III A: coordinated off-ball support in the human-controlled team.
+# Stable, bounded roles on top of native formation/marking, not new physics.
+edit(m,"  int fluidFlow=1;","  int fluidFlow=1;\n  int fluidCollective=1, fluidSupport=65, fluidRuns=55;")
+edit(m,"                    if(in>>flow) fluidFlow=flow==1;",r'''                    if(in>>flow) {
+                      fluidFlow=flow==1;
+                      int collective,support,runs;
+                      if(in>>collective>>support>>runs) {
+                        fluidCollective=collective==1;
+                        fluidSupport=std::clamp(support,0,100);
+                        fluidRuns=std::clamp(runs,0,100);
+                      }
+                    }''')
+edit(rh,"bool HorizonFluidFlowEnabled();",r'''bool HorizonFluidFlowEnabled();
+bool HorizonFluidCollectiveEnabled();
+int HorizonFluidSupport();
+int HorizonFluidRuns();''')
+edit(m,"bool HorizonFluidFlowEnabled() {return HorizonFluidEnabled() && hzTouch.fluidFlow;}",r'''bool HorizonFluidFlowEnabled() {return HorizonFluidEnabled() && hzTouch.fluidFlow;}
+bool HorizonFluidCollectiveEnabled() {return HorizonFluidEnabled() && hzTouch.fluidCollective;}
+int HorizonFluidSupport() {return hzTouch.fluidSupport;}
+int HorizonFluidRuns() {return hzTouch.fluidRuns;}''')
+th="src/onthepitch/teamAIcontroller.hpp"
+edit(th,"  void UpdateHorizonRhythm();",r'''  void UpdateHorizonRhythm();
+  void UpdateHorizonCollective();
+  void ClearHorizonCollective();
+  int GetHorizonCollectiveRole(int id) const;
+  bool GetHorizonCollectiveTarget(int id,Vector3& point) const;
+  int GetHorizonCollectiveID(int slot) const {return slot>=0 && slot<3?hzCollectiveID[slot]:-1;}
+  int GetHorizonCollectiveCarrier() const {return hzCollectiveCarrier;}
+  int GetHorizonCollectivePasser() const {return hzCollectivePasser;}
+  unsigned long GetHorizonCollectiveChanges() const {return hzCollectiveChanges;}''')
+edit(th,"  int horizonPhase=0;",r'''  int horizonPhase=0;
+  int hzCollectiveCarrier=-1,hzCollectivePasser=-1;
+  int hzCollectiveID[3]={-1,-1,-1};
+  Vector3 hzCollectivePoint[3];
+  unsigned long hzCollectiveUpdated=0,hzCollectiveSeen=0,hzCollectivePassUntil=0,hzCollectiveChanges=0;
+  bool hzCollectiveValid=false;''')
+edit(tc,"void TeamAIController::UpdateHorizonRhythm() {",r'''void TeamAIController::ClearHorizonCollective() {
+  hzCollectiveCarrier=hzCollectivePasser=-1;
+  for(int i=0;i<3;++i) hzCollectiveID[i]=-1;
+  hzCollectiveUpdated=hzCollectiveSeen=hzCollectivePassUntil=0;
+  hzCollectiveValid=false;
+}
+int TeamAIController::GetHorizonCollectiveRole(int id) const {
+  if(!hzCollectiveValid || !HorizonFluidCollectiveEnabled() || team->GetID()!=0 ||
+      !match->IsInPlay() || match->IsInSetPiece() ||
+      match->GetTeam(1)->HasUniquePossession() || match->GetBallRetainer()) return -1;
+  for(int i=0;i<3;++i) if(hzCollectiveID[i]==id) return i;
+  return -1;
+}
+bool TeamAIController::GetHorizonCollectiveTarget(int id,Vector3& point) const {
+  const int role=GetHorizonCollectiveRole(id);
+  if(role<0) return false;
+  point=hzCollectivePoint[role]; return true;
+}
+void TeamAIController::UpdateHorizonCollective() {
+  if(!HorizonFluidCollectiveEnabled() || team->GetID()!=0 ||
+      !match->IsInPlay() || match->IsInSetPiece() || match->GetBallRetainer() ||
+      match->GetTeam(1)->HasUniquePossession() || !horizonPossession ||
+      HorizonFluidSupport()==0) {
+    ClearHorizonCollective(); return;
+  }
+  const auto now=match->GetActualTime_ms();
+  auto* carrier=team->GetDesignatedTeamPossessionPlayer();
+  if(!carrier || !carrier->IsActive() ||
+      carrier->GetFormationEntry().role==e_PlayerRole_GK) {
+    ClearHorizonCollective(); return;
+  }
+  // Keep the shape briefly while a pass travels; do not chase its predicted
+  // receiver or bounce assignments between marginal possession candidates.
+  if(!carrier->HasPossession() && !carrier->HasUniquePossession()) {
+    if(!hzCollectiveValid || now<hzCollectiveSeen || now-hzCollectiveSeen>500)
+      ClearHorizonCollective();
+    return;
+  }
+  hzCollectiveSeen=now;
+  const int carrierID=carrier->GetID();
+  const bool changed=carrierID!=hzCollectiveCarrier;
+  if(changed) {
+    auto* old=hzCollectiveCarrier>=0?team->GetPlayer(hzCollectiveCarrier):nullptr;
+    if(old && old->IsActive() && old->GetLastTouchType()==e_TouchType_Intentional_Kicked &&
+        now>=old->GetLastTouchTime_ms() && now-old->GetLastTouchTime_ms()<2000) {
+      hzCollectivePasser=old->GetID(); hzCollectivePassUntil=now+1700;
+    }
+    hzCollectiveCarrier=carrierID;
+    ++hzCollectiveChanges;
+  }
+  if(now>=hzCollectivePassUntil) hzCollectivePasser=-1;
+  if(!changed && hzCollectiveValid && now>=hzCollectiveUpdated &&
+      now-hzCollectiveUpdated<220) return;
+  hzCollectiveUpdated=now;
+  const int oldIDs[3]={hzCollectiveID[0],hzCollectiveID[1],hzCollectiveID[2]};
+  for(int i=0;i<3;++i) hzCollectiveID[i]=-1;
+  hzCollectiveValid=true;
+  std::vector<Player*> mates,opponents;
+  team->GetActivePlayers(mates); match->GetActiveTeamPlayers(1,opponents);
+  const Vector3 origin=carrier->GetPosition().Get2D();
+  const float sign=-team->GetSide();
+  const float tempo=std::clamp(horizonTempo,0.f,1.f);
+  const int preset=HorizonTeamPreset(0);
+  const int widthOrder=preset>=0?HorizonTeamOrder(0,HorizonTactics::Width):2;
+  const float widthScale=0.85f+0.075f*widthOrder;
+  const int direct=preset>=0?HorizonTeamOrder(0,HorizonTactics::Directness):2;
+  const float forwardBias=0.85f+0.075f*direct;
+  const float inward=origin.coords[1]>=0.f?-1.f:1.f;
+  Vector3 anchors[3]={
+    origin+Vector3(-sign*(5.f+2.f*(1.f-tempo)),inward*7.f*widthScale,0),
+    origin+Vector3(sign*(5.f+5.f*tempo)*forwardBias,-inward*8.f*widthScale,0),
+    origin+Vector3(sign*(15.f+5.f*tempo)*forwardBias,inward*10.f*widthScale,0)};
+  // Near a touchline, offer the second passing angle inside instead of
+  // outside the pitch. Keep different longitudinal/lateral passing lanes.
+  if(std::abs(origin.coords[1])>pitchHalfH-10.f)
+    anchors[1]=origin+Vector3(sign*(7.f+5.f*tempo),inward*4.f,0);
+  const auto clearance=[&](const Vector3& target) {
+    const Vector3 delta=target-origin;
+    const float d2=std::max(1.f,delta.GetDotProduct(delta));
+    float lane=10.f,space=10.f;
+    for(auto* opp:opponents) {
+      const Vector3 q=opp->GetPosition().Get2D()+opp->GetMovement().Get2D()*0.15f;
+      const float t=std::clamp((q-origin).GetDotProduct(delta)/d2,0.15f,1.f);
+      lane=std::min(lane,(q-origin-delta*t).GetLength());
+      space=std::min(space,(q-target).GetLength());
+    }
+    return std::min(lane,space*0.75f);
+  };
+  const bool defensivePreset=preset>=0 && HorizonTeamOrder(0,HorizonTactics::Win)==0;
+  const bool activeNativeRun=attackingRunPlayer && endApplyAttackingRun_ms>now;
+  const bool allowRun=!defensivePreset && !activeNativeRun && HorizonFluidRuns()>0 &&
+      horizonOpportunity>0.28f+0.24f*(1.f-HorizonFluidRuns()/100.f) &&
+      tempo>0.48f && origin.coords[0]*sign>-18.f;
+  for(int slot=0;slot<(allowRun?3:2);++slot) {
+    Player* best=nullptr;
+    Vector3 bestPoint(0);
+    float bestScore=1e6f;
+    for(auto* q:mates) {
+      const int id=q->GetID();
+      if(q==carrier || !q->IsActive() || q->GetExternalController() ||
+          HorizonPlaygroundFrozen(q) || id==hzCollectiveID[0] || id==hzCollectiveID[1] ||
+          (activeNativeRun && q==attackingRunPlayer)) continue;
+      const auto role=q->GetFormationEntry().role;
+      if(role==e_PlayerRole_GK || role==e_PlayerRole_CB || role==e_PlayerRole_LB ||
+          role==e_PlayerRole_RB) continue;
+      if(role==e_PlayerRole_DM && slot!=0) continue;
+      if(slot==2 && AI_GetMindSet(role)<0.5f) continue;
+      const Vector3 pos=q->GetPosition().Get2D();
+      if((pos-origin).GetLength()>30.f) continue;
+      const Vector3 base=GetAdaptedFormationPosition(q,false).Get2D();
+      // Search only three nearby lane options, never move a player far
+      // outside their assigned tactical region.
+      for(int alt=-1;alt<=1;++alt) {
+        Vector3 point=anchors[slot]+Vector3(0,alt*3.f,0);
+        point.coords[0]=std::clamp(point.coords[0],-pitchHalfW+2.f,pitchHalfW-2.f);
+        point.coords[1]=std::clamp(point.coords[1],-pitchHalfH+2.f,pitchHalfH-2.f);
+        const Vector3 fromBase=point-base;
+        const float baseDist=fromBase.GetLength();
+        if(baseDist>17.f) continue;
+        if((point-origin).GetLength()<5.f) continue;
+        bool overlaps=false;
+        for(int other=0;other<slot;++other)
+          if(hzCollectiveID[other]>=0 && (point-hzCollectivePoint[other]).GetLength()<6.f)
+            overlaps=true;
+        if(overlaps) continue;
+        const float clear=clearance(point);
+        if(slot==2 && clear<2.f) continue;
+        float score=(point-pos).GetLength()+0.55f*baseDist-2.0f*clear;
+        if(id==oldIDs[slot] && !changed) score-=3.f;
+        if(id==hzCollectivePasser && slot!=0) score-=3.5f;
+        if(slot==2) score-=2.f*AI_GetMindSet(role);
+        if(score<bestScore || (score==bestScore && best && id<best->GetID())) {
+          best=q; bestPoint=point; bestScore=score;
+        }
+      }
+    }
+    if(best) {hzCollectiveID[slot]=best->GetID(); hzCollectivePoint[slot]=bestPoint;}
+  }
+}
+void TeamAIController::UpdateHorizonRhythm() {''')
+edit(tc,"  UpdateHorizonRhythm();\n  if (!teamHasPossession)","  UpdateHorizonRhythm();\n  UpdateHorizonCollective();\n  if (!teamHasPossession)")
+edit(tc,"  horizonLastUpdate=0; horizonGainTime=0; horizonPhase=0;",r'''  horizonLastUpdate=0; horizonGainTime=0; horizonPhase=0;
+  ClearHorizonCollective(); hzCollectiveChanges=0;''')
+# Blend coordinated targets into the existing support force field, before
+# its native offside and pitch bounds. No teleport, no overriding defense.
+edit(el,"  float margin = 0.08f;\n  if (forceNoOffside)",r'''  Vector3 hzTarget(0);
+  const int hzRole=team->GetController()->GetHorizonCollectiveRole(player->GetID());
+  if(!makeRun && hzRole>=0 && !CastPlayer()->GetExternalController() &&
+      player!=designatedPlayer &&
+      team->GetController()->GetHorizonCollectiveTarget(player->GetID(),hzTarget)) {
+    const Vector3 correction=hzTarget-forceFieldPosition;
+    const float amount=std::min(correction.GetLength(),hzRole==2?5.f:4.f);
+    const float strength=(hzRole==2?HorizonFluidRuns():HorizonFluidSupport())/100.f;
+    forceFieldPosition+=correction.GetNormalized(Vector3(0))*amount*strength;
+  }
+  float margin = 0.08f;
+  if (forceNoOffside)''')
+# Encourage a useful supporting pass only if its original passing odds are
+# good; existing tactical thresholds and native selection remain intact.
+edit(el,"      if (progressiveCandidate || supportCandidate) {",r'''      const int hzLink=team->GetController()->GetHorizonCollectiveRole(mates.at(i)->GetID());
+      const bool hzLinkCandidate=hzLink>=0 && mateSit.spaceRating>0.30f &&
+        (mates.at(i)->GetPosition()-player->GetPosition()).GetLength()<26.f;
+      if (progressiveCandidate || supportCandidate || hzLinkCandidate) {''')
+edit(el,"        float totalRating = mateRating.tacticalDiffRating * tacticalDiffWeight +",r'''        if(hzLinkCandidate && mateRating.passRating>0.45f) {
+          const float tempoNow=team->GetController()->GetHorizonTempo();
+          mateRating.supportRating+=0.10f*HorizonFluidSupport()/100.f*
+              (hzLink==2?tempoNow:1.f-0.4f*tempoNow);
+        }
+        float totalRating = mateRating.tacticalDiffRating * tacticalDiffWeight +''')
+# Faster rhythm is contextual, not universal. Avoid adding a second
+# automatic run when the collective plan already has a third-man option.
+edit(tc,"          if (runConditionsRating >= rhythmRunThreshold) {",r'''          if (runConditionsRating >= rhythmRunThreshold &&
+              !(HorizonFluidCollectiveEnabled() && team->GetID()==0 &&
+                GetHorizonCollectiveID(2)>=0)) {''')
+edit(m,r'    << ",\"fluid_flow_v\":1"',r'''    << ",\"fluid_collective_v\":1"
+    << ",\"fluid_collective_active\":" << (HorizonFluidCollectiveEnabled()?"true":"false")
+    << ",\"fluid_collective_values\":[" << HorizonFluidSupport() << ',' << HorizonFluidRuns() << ']'
+    << ",\"fluid_collective_carrier\":" << GetTeam(0)->GetController()->GetHorizonCollectiveCarrier()
+    << ",\"fluid_collective_passer\":" << GetTeam(0)->GetController()->GetHorizonCollectivePasser()
+    << ",\"fluid_collective_ids\":[" << GetTeam(0)->GetController()->GetHorizonCollectiveID(0)
+       << ',' << GetTeam(0)->GetController()->GetHorizonCollectiveID(1)
+       << ',' << GetTeam(0)->GetController()->GetHorizonCollectiveID(2) << ']'
+    << ",\"fluid_collective_changes\":" << GetTeam(0)->GetController()->GetHorizonCollectiveChanges()
+    << ",\"fluid_flow_v\":1"''')
+print("Fluid III A: bounded support triangles, pass-and-move and contextual third-man roles, native tactics retained.")
