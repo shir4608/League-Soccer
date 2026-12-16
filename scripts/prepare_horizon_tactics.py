@@ -608,3 +608,125 @@ edit(u,"        touchVec = touchVec * (1.0f - bumpyRideBias) + currentBallVec * 
 edit(m,r'    << ",\"tap_hold_v\":1"',r'''    << ",\"tap_hold_v\":1"
     << ",\"ground_pass_v\":1"''')
 print("Footballer Control phase 1: bounded career ground-pass charge, separated assistance, contact telemetry.")
+
+
+# Human Responsiveness phase A: career-touch only, valid native contact.
+# No new reach tolerance, AI policy, or ball power changes.
+edit("src/gamedefines.hpp","  float hzGroundPassCharge=-1.f;","  float hzGroundPassCharge=-1.f;\n  bool hzHumanResponse=false;\n  unsigned long hzPressMs=0,hzReleaseMs=0,hzQueueMs=0;")
+edit(hh,"  Vector3 horizonPreparedAim=Vector3(0);",r'''  Vector3 horizonPreparedAim=Vector3(0);
+  unsigned long hzPressMs=0,hzReleaseMs=0,hzQueueMs=0;
+  bool hzResponseReleased=false,hzResponseQueued=false;''')
+# Start at the actual controller-observed press (not the UI event).
+edit(hc,"      gauge_ms += 10;\n      gauge_ms = clamp(gauge_ms, 10,",r'''      if(gauge_ms==0 && HorizonEvolutionEnabled() && hid->GetIdentifier()=="horizon-touch" &&
+          team->HasHorizonCareerControl() && !match->IsInSetPiece()) {
+        hzPressMs=match->GetActualTime_ms();
+        hzReleaseMs=hzQueueMs=0;
+        hzResponseReleased=hzResponseQueued=false;
+        printf("[hz response] press t=%lu action=%d\n",hzPressMs,static_cast<int>(actionButton));
+      }
+      gauge_ms += 10;
+      gauge_ms = clamp(gauge_ms, 10,''')
+edit(hc,"      // Freeze input on release, while the action awaits a legal contact.",r'''      if(!hzResponseReleased && HorizonEvolutionEnabled() && hid->GetIdentifier()=="horizon-touch" &&
+          team->HasHorizonCareerControl() && !match->IsInSetPiece()) {
+        hzResponseReleased=true;
+        hzReleaseMs=match->GetActualTime_ms();
+        printf("[hz response] release press=%lu t=%lu hold=%d\n",hzPressMs,hzReleaseMs,gauge_ms);
+      }
+      // Freeze input on release, while the action awaits a legal contact.''')
+edit(hc,"       (!hzAnticipation && CastPlayer()->GetTimeNeededToGetToBall_ms() >",r'''       (!hzAnticipation &&
+        !(HorizonEvolutionEnabled() && hid->GetIdentifier()=="horizon-touch" &&
+          team->HasHorizonCareerControl() && CastPlayer()->HasPossession()) &&
+        CastPlayer()->GetTimeNeededToGetToBall_ms() >''')
+# Mark the committed command once per press. Original controller continues
+# to own expiry, cancellation, retry and charge semantics.
+edit(hc,"        command.hzAimLocked=touchCharge;",r'''        command.hzAimLocked=touchCharge;
+        if(touchCharge && team->HasHorizonCareerControl() && !match->IsInSetPiece() &&
+            hzResponseReleased) {
+          if(!hzResponseQueued) {
+            hzQueueMs=match->GetActualTime_ms();
+            hzResponseQueued=true;
+            printf("[hz response] queue press=%lu release=%lu t=%lu\n",hzPressMs,hzReleaseMs,hzQueueMs);
+          }
+          command.hzHumanResponse=true;
+          command.hzPressMs=hzPressMs;
+          command.hzReleaseMs=hzReleaseMs;
+          command.hzQueueMs=hzQueueMs;
+        }''',expected=4)
+edit(hc,"    horizonPreparedAim=Vector3(0);\n  }",r'''    horizonPreparedAim=Vector3(0);
+    hzResponseReleased=hzResponseQueued=false;
+    hzPressMs=hzReleaseMs=hzQueueMs=0;
+  }''')
+edit(hc,"  horizonPreparedAim=Vector3(0);\n  actionButton",r'''  horizonPreparedAim=Vector3(0);
+  hzResponseReleased=hzResponseQueued=false;
+  hzPressMs=hzReleaseMs=hzQueueMs=0;
+  actionButton''')
+# Prefer an earlier nominal contact only within the top three already
+# filtered clips, and only with close body/motion compatibility.
+# The normal GetBestCheatableAnimID still validates every touch.
+edit(u,"  int selectedAnimID = -1;",r'''  if(command.hzHumanResponse && dataSet.size()>1 &&
+      (command.desiredFunctionType==e_FunctionType_ShortPass ||
+       command.desiredFunctionType==e_FunctionType_LongPass ||
+       command.desiredFunctionType==e_FunctionType_HighPass ||
+       command.desiredFunctionType==e_FunctionType_Shot)) {
+    auto first=dataSet.begin();
+    auto best=first;
+    Animation* original=anims->GetAnim(*first);
+    int bestFrame=atoi(original->GetVariable("touchframe").c_str());
+    const int oldFrame=bestFrame;
+    int inspected=0;
+    for(auto it=dataSet.begin();it!=dataSet.end() && inspected<3;++it,++inspected) {
+      Animation* candidate=anims->GetAnim(*it);
+      int frame=atoi(candidate->GetVariable("touchframe").c_str());
+      if(frame>0 && bestFrame>0 && frame+4<=bestFrame &&
+          fabs(candidate->GetIncomingBodyAngle()-original->GetIncomingBodyAngle())<0.20f &&
+          fabs(candidate->GetOutgoingBodyAngle()-original->GetOutgoingBodyAngle())<0.20f &&
+          fabs(candidate->GetOutgoingAngle()-original->GetOutgoingAngle())<0.20f &&
+          fabs(candidate->GetOutgoingVelocity()-original->GetOutgoingVelocity())<0.5f) {
+        best=it;bestFrame=frame;
+      }
+    }
+    if(best!=first) {
+      std::iter_swap(first,best);
+      printf("[hz response] prefer nominal contact old=%d new=%d press=%lu\n",
+             oldFrame*10,bestFrame*10,command.hzPressMs);
+    }
+  }
+  int selectedAnimID = -1;''')
+# Only report selected after the native requeue checks have succeeded.
+edit(u,"    currentAnim->touchFrame = touchFrame_tmp;",r'''    currentAnim->touchFrame = touchFrame_tmp;
+    if(command.hzHumanResponse) {
+      printf("[hz response] selected press=%lu release=%lu queue=%lu t=%lu anim=%d planned_ms=%d target=%d\n",
+             command.hzPressMs,command.hzReleaseMs,command.hzQueueMs,
+             static_cast<unsigned long>(match->GetActualTime_ms()),selectedAnimID,touchFrame_tmp*10,
+             command.touchInfo.targetPlayer?command.touchInfo.targetPlayer->GetID():-1);
+    }''')
+# Keep the chosen receiver and power when contact-time refinement would
+# retarget to somebody else. Do not force auto power or bypass feasibility.
+edit(u,"        float maxDeviationAngle = 0.15f * pi;",r'''        if(currentAnim->originatingCommand.hzHumanResponse && targetPlayer &&
+            targetPlayer->IsActive() && tmpTargetPlayer!=targetPlayer) {
+          printf("[hz response] prevented retarget press=%lu old=%d proposed=%d\n",
+                 currentAnim->originatingCommand.hzPressMs,targetPlayer->GetID(),
+                 tmpTargetPlayer?tmpTargetPlayer->GetID():-1);
+          tmpBallDirection=ballDirection;
+          tmpBallPower=ballPower;
+          tmpTargetPlayer=targetPlayer;
+        }
+        float maxDeviationAngle = 0.15f * pi;''')
+edit(u,"    if (fullBallDistance < touchableDistance &&\n        fabs(desiredBallHeight - match->GetBall()->Predict(0).coords[2]) < 1.0f) {",r'''    if(currentAnim->originatingCommand.hzHumanResponse) {
+      const auto& c=currentAnim->originatingCommand;
+      const bool legal=fullBallDistance<touchableDistance &&
+        fabs(desiredBallHeight-match->GetBall()->Predict(0).coords[2])<1.0f;
+      printf("[hz response] touch_window press=%lu release=%lu queue=%lu t=%lu legal=%d gap=%.3f\n",
+             c.hzPressMs,c.hzReleaseMs,c.hzQueueMs,static_cast<unsigned long>(match->GetActualTime_ms()),
+             int(legal),fullBallDistance);
+    }
+    if (fullBallDistance < touchableDistance &&
+        fabs(desiredBallHeight - match->GetBall()->Predict(0).coords[2]) < 1.0f) {''')
+edit(u,"        match->GetMatchData()->AddPassAttempt(team->GetID());",r'''        if(currentAnim->originatingCommand.hzHumanResponse)
+          printf("[hz response] pass_contact press=%lu t=%lu receiver=%d speed=%.3f\n",
+                 currentAnim->originatingCommand.hzPressMs,static_cast<unsigned long>(match->GetActualTime_ms()),
+                 targetPlayer?targetPlayer->GetID():-1,touchVec.GetLength());
+        match->GetMatchData()->AddPassAttempt(team->GetID());''')
+edit(m,r'    << ",\"ground_pass_v\":1"',r'''    << ",\"ground_pass_v\":1"
+    << ",\"human_response_v\":1"''')
+print("Human Responsiveness A: controller press/release/queue/selection/contact trace; bounded early clip preference; retain selected receiver.")
