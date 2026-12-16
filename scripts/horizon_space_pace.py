@@ -46,7 +46,7 @@ inline bool HorizonPaceResearch() {
 }
 ''')
     pb="src/onthepitch/player/playerbase.cpp"
-    edit(pb,'#include "playerbase.hpp"','#include "playerbase.hpp"\n#include "../horizon_pace_research.hpp"')
+    edit(pb,'#include "../humanspeed.hpp"','#include "../humanspeed.hpp"\n#include "../horizon_pace_research.hpp"')
     edit(pb,'  return 0.9f + GetStat("physical_velocity") * 0.1f;',r'''  if(HorizonPaceResearch()) return 0.82f+0.26f*std::clamp(GetStat("physical_velocity"),0.f,1.f);
   return 0.9f + GetStat("physical_velocity") * 0.1f;''')
     hb="src/onthepitch/player/humanoid/humanoidbase.cpp"
