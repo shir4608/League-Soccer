@@ -730,3 +730,75 @@ edit(u,"        match->GetMatchData()->AddPassAttempt(team->GetID());",r'''     
 edit(m,r'    << ",\"ground_pass_v\":1"',r'''    << ",\"ground_pass_v\":1"
     << ",\"human_response_v\":1"''')
 print("Human Responsiveness A: controller press/release/queue/selection/contact trace; bounded early clip preference; retain selected receiver.")
+
+
+# TEAM lab: independent numbered switch requests (not legacy L1).
+# Sort active outfield players by actual horizontal ball distance on first tap.
+# Keep that order during a short burst of taps; preserve natural pass switching.
+edit(m,"  int tacticPreset[2]={-1,-1};",r'''  long long teamSwitchRequest=0;
+  int tacticPreset[2]={-1,-1};''')
+edit(m,"          if(complete) for(int t=0;t<2;++t) for(int k=0;k<12;++k)\n            tacticOrders[t][k]=std::clamp(orders[t][k],0,HorizonTactics::limits[k]);",r'''          if(complete) {
+            for(int t=0;t<2;++t) for(int k=0;k<12;++k)
+              tacticOrders[t][k]=std::clamp(orders[t][k],0,HorizonTactics::limits[k]);
+            long long request=0;
+            if(in>>request && request>=0) teamSwitchRequest=request;
+          }''')
+edit(m,"bool hzTeamBall=false;",r'''bool hzTeamBall=false;
+long long hzSwitchSeen=0;
+unsigned long hzSwitchUntil=0;
+std::vector<int> hzSwitchOrder;
+size_t hzSwitchIndex=0;''')
+edit(m,"  hzTouch.Process();\n  auto* team=match->GetTeam(0);",r'''  hzTouch.Process();
+  if(hzTouch.mode!=2 || !match->IsInPlay() || match->IsInSetPiece()) {
+    hzSwitchUntil=0;hzSwitchOrder.clear();hzSwitchIndex=0;
+    hzSwitchSeen=hzTouch.teamSwitchRequest;
+  }
+  auto* team=match->GetTeam(0);''')
+edit(m,"    if(auto* selected=g->GetSelectedPlayer()) {",r'''    if(hzAppliedMode==2 && hzTouch.teamSwitchRequest!=hzSwitchSeen) {
+      hzSwitchSeen=hzTouch.teamSwitchRequest;
+      auto* current=g->GetSelectedPlayer();
+      if(match->IsInPlay() && !match->IsInSetPiece() && current && !current->HasPossession()) {
+        const unsigned long now=match->GetActualTime_ms();
+        if(hzSwitchOrder.empty() || now>=hzSwitchUntil) {
+          std::vector<Player*> active;team->GetActivePlayers(active);
+          const Vector3 ball=match->GetBall()->Predict(0).Get2D();
+          std::sort(active.begin(),active.end(),[&](Player* a,Player* b) {
+            const float da=(a->GetPosition().Get2D()-ball).GetLength();
+            const float db=(b->GetPosition().Get2D()-ball).GetLength();
+            return da==db?a->GetID()<b->GetID():da<db;
+          });
+          hzSwitchOrder.clear();
+          for(auto* p:active) if(p->GetFormationEntry().role!=e_PlayerRole_GK)
+            hzSwitchOrder.push_back(p->GetID());
+          hzSwitchIndex=0;
+        }
+        for(size_t i=0;i<hzSwitchOrder.size();++i) {
+          int id=hzSwitchOrder[hzSwitchIndex];
+          hzSwitchIndex=(hzSwitchIndex+1)%hzSwitchOrder.size();
+          auto* target=team->GetPlayer(id);
+          if(target && target->IsActive() && id!=current->GetID()) {
+            hzSwitchUntil=now+1500;
+            g->SetSelectedPlayerID(id);
+            printf("[horizon team switch] request=%lld player=%d rank=%zu/%zu\n",
+                   hzSwitchSeen,id,(hzSwitchIndex+hzSwitchOrder.size()-1)%hzSwitchOrder.size()+1,hzSwitchOrder.size());
+            break;
+          }
+        }
+      }
+    }
+    if(auto* selected=g->GetSelectedPlayer()) {''')
+edit(m,"bool HorizonTouchSwipe() { return hzTouch.swipe; }",r'''bool HorizonTouchSwipe() { return hzTouch.swipe; }
+bool HorizonTeamManualSwitchActive(Match* match) {
+  return hzAppliedMode==2 && match->IsInPlay() && !match->IsInSetPiece() &&
+         match->GetActualTime_ms()<hzSwitchUntil;
+}''')
+# Prevent automatic selection from immediately undoing manual defensive switch.
+# A pass to a teammate who actually gains unique possession still auto-selects.
+edit("src/onthepitch/team.cpp","void Team::SelectPlayer(Player* player) {",r'''bool HorizonTeamManualSwitchActive(Match* match);
+void Team::SelectPlayer(Player* player) {''')
+edit("src/onthepitch/team.cpp","  if (AllowsAutomaticPlayerSelection(ReadConfiguredPlayerSwitchMode(*GetConfiguration())) &&",r'''  if (!(GetID()==0 && HorizonTeamManualSwitchActive(match) && !player->HasUniquePossession()) &&
+      AllowsAutomaticPlayerSelection(ReadConfiguredPlayerSwitchMode(*GetConfiguration())) &&''')
+edit(m,r'    << ",\"human_response_v\":1"',r'''    << ",\"human_response_v\":1"
+    << ",\"team_switch_v\":1"
+    << ",\"team_switch_ack\":" << hzSwitchSeen''')
+print("TEAM distance-cycle switch: independent request counter, native selection, 1500ms defensive cycle.")
