@@ -129,8 +129,7 @@ def prepare():
       << ",\"possession_ms\":" << d->GetPossessionTime_ms(t)''')
     prepare_intelligence()
     prepare_execution_audit()
-    prepare_animation_audit()
-    print("Prepared Research Runner 6.0: animation feasibility audit")
+    print("Prepared Tactical Identity 1.0: matched coach presets, no experimental IQ")
 
 
 def prepare_intelligence():
@@ -639,8 +638,10 @@ Vector3 ElizaController::GetSupportPosition(const MentalImage* mentalImage,''')
       }''')
 
 # Matched side swaps, all with validated Revision B. Keep real database players.
-PAIRS=[((0,0),6101),((1,10),6201),((10,1),6201),((8,2),6202),((2,8),6202)]
-CASES=[(True,pair,seed,True,iq) for iq in (False,True) for pair,seed in PAIRS]
+# Same teams and balanced opponent within each seed/side block.
+IDENTITY_PRESETS=(0,1,2,3,10)
+CASES=[(True,(p,0) if side==0 else (0,p),seed,True,False)
+       for side,seed in ((0,7101),(1,7102)) for p in IDENTITY_PRESETS]
 NAMES=["Balanced","Wing Play","Gegenpress","Tiki-Taka","Vertical Tiki-Taka","Control Possession","Route One","Fluid Counter Attack","Direct Counter Attack","Catenaccio","Park the Bus"]
 def mean(v): return round(statistics.fmean(v),4) if v else None
 def analyse(directory,pair,evolution,seed,revision_b,iq):
@@ -797,14 +798,16 @@ def analyse(directory,pair,evolution,seed,revision_b,iq):
             "definitions":{"speed_bins_mps":[0.3,2,6],"defensive_depth":"four deepest after excluding deepest player; role proxy, not exact defensive line","duration":"15 minute active simulation scaled to 90 minute match clock","possession":"single HasUniquePossession player; excludes contested and free ball frames","pressing":"defending players near or moving toward ball, not intent","passing_lanes":"geometric proxy, opponents within 1.5m of line; not actual interception prediction","shots_on_target":"legacy linear projection; contact and goal events audited separately","seeds":"paired initial seeds, scheduling may diverge"}}
     result["ok"]=bool(final and final["match_ms"]>=5400000 and live>=100 and valid>=rows*0.98 and len(intents)==2 and sum(map(sum,intents))>0 and all(t for t in traces))
     result["attack_audit"]=attack_audit(directory)
-    result["runner_version"]="6.0"
+    result["runner_version"]="Tactical Identity 1.0"
     result["execution_audit"]=execution_audit(directory)
     ex=result["execution_audit"]
-    result["animation_audit"]=animation_audit(directory)
-    aa=result["animation_audit"]
-    result["ok"]=result["ok"] and aa["malformed"]==0 and aa["rows"]==ex["total"]["attempt"]
+    result["tactical_identity"]=tactical_identity(directory)
+    result["ok"]=result["ok"] and result["tactical_identity"]["valid"]
     result["ok"]=result["ok"] and ex["total"]["queued"]>0 and ex["total"]["contact"]>0 and ex["malformed"]==0 and ex["orphan"]==0
     result["football_iq"]=iq
+    result["focal_team"]=0 if seed==7101 else 1
+    result["focal_preset"]=pair[result["focal_team"]]
+    result["comparison_block"]=seed
     result["iq_counts"]=[dict(zip(("opportunity_candidate","progressive_pass_queued","support_improved","quality_shot_prioritized"),v)) for v in (last or {}).get("iq_counts",[])]
     result["ok"]=result["ok"] and len(result["iq_counts"])==2
     result["ok"]=result["ok"] and bool(result["attack_audit"]["players"]) and all(len(p["skill"])==6 for p in result["attack_audit"]["players"])
@@ -817,6 +820,145 @@ def analyse(directory,pair,evolution,seed,revision_b,iq):
 
 
 
+
+
+def tactical_identity(directory):
+    from collections import defaultdict,Counter
+    from bisect import bisect_right
+    sums=[defaultdict(lambda:[0.,0.]) for _ in range(2)]
+    contexts=[defaultdict(lambda:defaultdict(lambda:[0.,0.])) for _ in range(2)]
+    tr=[Counter(),Counter()]
+    roster=[{},{}]
+    timeline=[];last=None;last_owner=None;last_owned=None;transition=None
+    def add(t,key,value,dt,ctx):
+        for d in (sums[t],contexts[t][ctx]):
+            d[key][0]+=value*dt;d[key][1]+=dt
+    def finish(c,complete):
+        if c is None:return
+        gaining,losing,start,x0,maxx,near,regained=c
+        if complete:
+            tr[gaining]["gain_windows_completed"]+=1
+            tr[gaining]["gain_progress_10m"]+=int(maxx-x0>=10)
+            tr[gaining]["gain_progress_sum_m"]+=max(0,maxx-x0)
+            tr[losing]["loss_windows_completed"]+=1
+            tr[losing]["loss_regain_2s"]+=int(regained)
+            tr[losing]["loss_double_pressure_2s"]+=int(near)
+        else:
+            tr[gaining]["gain_windows_censored"]+=1
+    with (directory/"frames.jsonl").open() as source:
+        for line in source:
+            try:f=json.loads(line)
+            except (ValueError,UnicodeError):continue
+            now=f["sim_ms"];dt=(now-last)/1000 if last is not None else 0.;last=now
+            live=bool(f.get("in_play") and not f.get("set_piece"))
+            bx,by,bz=f["ball"]["pos"]
+            timeline.append((now,live))
+            for p in f["players"]:
+                roster[p["team"]][p["id"]]={"id":p["id"],"role":p.get("role"),"skill":p.get("skill",[])}
+            if not live or not 0<dt<=.1:
+                finish(transition,False);transition=None;last_owner=None;last_owned=None
+                continue
+            owners=[p for p in f["players"] if p.get("has_ball")]
+            owner=owners[0] if len(owners)==1 else None
+            own=owner["team"] if owner else None
+            side=[q["side"] for q in f["research_stats"]]
+            if transition is not None:
+                gaining,losing,start,x0,maxx,near,regained=transition
+                if now-start>2000:
+                    finish(transition,True);transition=None
+                else:
+                    if own==gaining:transition[4]=max(maxx,-side[gaining]*bx)
+                    if own==losing:transition[6]=True
+                    if owner and own==gaining:
+                        ax,ay=owner["pos"][:2]
+                        close=sum(math.hypot(p["pos"][0]-ax,p["pos"][1]-ay)<=3 for p in f["players"] if p["team"]==losing and not p.get("gk"))
+                        if close>=2:transition[5]=True
+            if own is not None:
+                if last_owner is not None and own!=last_owner and last_owned is not None and now-last_owned<=800 and transition is None:
+                    x=-side[own]*bx
+                    transition=[own,last_owner,now,x,x,False,False]
+                last_owner=own;last_owned=now
+            elif last_owned is not None and now-last_owned>800:
+                last_owner=None;last_owned=None
+            if owner is None:continue
+            ax,ay=owner["pos"][:2]
+            for t in (0,1):
+                ps=[p for p in f["players"] if p["team"]==t and not p.get("gk")]
+                if len(ps)<4:continue
+                x=[-side[t]*p["pos"][0] for p in ps];y=[p["pos"][1] for p in ps]
+                ballx=-side[t]*bx
+                zone="defensive" if ballx<-18.33 else "attacking" if ballx>18.33 else "middle"
+                phase="attack" if own==t else "defend"
+                ctx=phase+"_"+zone
+                add(t,phase+"_width_m",max(y)-min(y),dt,ctx)
+                add(t,phase+"_length_m",max(x)-min(x),dt,ctx)
+                add(t,phase+"_deepest_four_x_m",statistics.fmean(sorted(x)[:4]),dt,ctx)
+                add(t,phase+"_centroid_x_m",statistics.fmean(x),dt,ctx)
+                add(t,phase+"_wide_players",sum(abs(v)>=23 for v in y),dt,ctx)
+                add(t,phase+"_speed_mps",statistics.fmean(math.hypot(*p["vel"][:2]) for p in ps),dt,ctx)
+                distances=[math.hypot(p["pos"][0]-ax,p["pos"][1]-ay) for p in ps]
+                if own!=t:
+                    add(t,"nearest_defender_m",min(distances),dt,ctx)
+                    add(t,"double_pressure_fraction",float(sum(d<=3 for d in distances)>=2),dt,ctx)
+                    close=0
+                    for p,d in zip(ps,distances):
+                        if .01<d<=8:
+                            vx,vy=p["vel"][:2]
+                            if ((ax-p["pos"][0])*vx+(ay-p["pos"][1])*vy)/d>1:close+=1
+                    add(t,"closing_defenders_8m",close,dt,ctx)
+                    add(t,"behind_ball_fraction",sum(v<ballx for v in x)/len(x),dt,ctx)
+                else:
+                    mates=[(p,d) for p,d in zip(ps,distances) if p["id"]!=owner["id"]]
+                    opponents=[p for p in f["players"] if p["team"]!=t]
+                    available=[];runners=0
+                    for p,d in mates:
+                        dx=p["pos"][0]-ax;dy=p["pos"][1]-ay
+                        if -side[t]*dx>2 and -side[t]*p["vel"][0]>3:runners+=1
+                        if not 4<=d<=18:continue
+                        clear=True
+                        for op in opponents:
+                            ox,oy=op["pos"][:2]
+                            k=((ox-ax)*dx+(oy-ay)*dy)/(d*d)
+                            if 0<=k<=1 and math.hypot(ox-ax-k*dx,oy-ay-k*dy)<1.5:clear=False;break
+                        if clear:available.append((dx,dy))
+                    add(t,"short_support_options",len(available),dt,ctx)
+                    triangle=any((a*c+b*d)/(math.hypot(a,b)*math.hypot(c,d))<math.cos(math.radians(35))
+                        for i,(a,b) in enumerate(available) for c,d in available[:i])
+                    add(t,"support_triangle_fraction",float(triangle),dt,ctx)
+                    add(t,"forward_offball_runners",runners,dt,ctx)
+                    add(t,"wide_ball_fraction",float(abs(by)>=23),dt,ctx)
+    finish(transition,False)
+    times=[a[0] for a in timeline]
+    passes=[Counter(),Counter()];last_pass=[None,None];intervals=[[],[]]
+    with (directory/"events.tsv").open() as source:
+        for line in source:
+            v=line.rstrip("\n").split("\t")
+            if len(v)<12 or v[0]!="pass":continue
+            tm,t,fn=int(v[1]),int(v[2]),int(v[4])
+            if t not in (0,1):continue
+            i=bisect_right(times,tm)-1
+            if i<0 or tm-times[i]>100 or not timeline[i][1]:continue
+            x,y,z,vx,vy,vz,side=map(float,v[5:12])
+            p=passes[t];p["open_play"]+=1
+            p[{4:"short",5:"through_long",6:"high"}.get(fn,"other")]+=1
+            p["forward"]+=int(-side*vx>1);p["wide_origin"]+=int(abs(y)>=23)
+            p["switch_direction_proxy"]+=int(abs(vy)>8 and y*vy<0 and abs(y)>12)
+            if last_pass[t] is not None and 0<tm-last_pass[t]<=3000:intervals[t].append(tm-last_pass[t])
+            last_pass[t]=tm
+    def pack(d):
+        return {k:{"mean":round(v[0]/v[1],4),"seconds":round(v[1],3)} for k,v in d.items() if v[1]>0}
+    return {"valid":all(len(r)==11 for r in roster) and all(s for s in sums),
+        "roster":[sorted(r.values(),key=lambda p:p["id"]) for r in roster],
+        "teams":[{"metrics":pack(sums[t]),"by_phase_ball_zone":{k:pack(v) for k,v in contexts[t].items()},
+                  "transitions":dict(tr[t]),"passes":dict(passes[t]),"pass_interval_under_3s_ms_median":round(statistics.median(intervals[t]),1) if intervals[t] else None} for t in (0,1)],
+        "definitions":{"focal":"same database sides and seed within block; opponent Balanced; IQ off",
+          "context":"own-goal normalized x, open play unique possession, conditioned by ball third",
+          "transition":"observed change of unique possession within 800ms; nonoverlapping two-second windows; stoppage censored",
+          "pressure":"actual nearby defenders and velocity toward owner, not coach requests",
+          "support_triangle":"two unobstructed 4-18m geometric lanes >=35 degrees apart; proxy",
+          "switch_direction_proxy":"lateral launch toward opposite side, not verified completed switch",
+          "pass_interval":"successive same-team launches <=3s; not necessarily same possession",
+          "limitations":"two seed/side blocks; scheduling diverges; no human perceptual test; formation and roster not manipulated"}}
 
 def animation_audit(directory):
     from collections import Counter,defaultdict
