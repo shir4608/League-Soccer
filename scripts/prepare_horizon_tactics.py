@@ -583,7 +583,7 @@ edit(hc,"    if(actionButton==e_ButtonFunction_ShortPass) return clamp(pow(q,hor
         const float oldQ=0.18f+0.82f*std::clamp((shownGauge_ms-100.f)/200.f,0.f,1.f);
         return clamp(pow(oldQ,0.65f),0.01f,1.f);
       }
-      if(player && CastPlayer()->GetTeam()->HasHorizonCareerControl())
+      if(player && team && team->HasHorizonCareerControl())
         return 0.08f+0.92f*HorizonGroundPassCharge(shownGauge_ms);
       return clamp(pow(q,0.7f),0.01f,1.f);
     }''')
