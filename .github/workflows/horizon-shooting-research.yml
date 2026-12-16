@@ -1,0 +1,38 @@
+name: Horizon Shooting Freedom Validation
+on:
+  push:
+    branches: [horizon-shooting-freedom-research]
+    paths:
+      - '.github/workflows/horizon-shooting-research.yml'
+      - 'scripts/horizon_shooting_research.py'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  paired_research:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 100
+    strategy:
+      fail-fast: false
+      matrix:
+        case: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9]
+    steps:
+      - uses: actions/checkout@v4
+      - name: Dependencies
+        run: bash scripts/setup_linux_deps.sh
+      - name: Prepare Build 29 shooting-only experiment
+        run: |
+          python3 -m py_compile scripts/horizon_shooting_research.py
+          python3 scripts/horizon_shooting_research.py prepare
+      - name: Compile Linux simulation
+        run: |
+          cmake -S . -B build-research -G Ninja -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=OFF
+          cmake --build build-research --parallel 2
+      - name: Run paired matches
+        run: python3 scripts/horizon_shooting_research.py run --case ${{ matrix.case }}
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: Shooting-Freedom-pair-${{ matrix.case }}
+          path: research-output/
+          if-no-files-found: warn
