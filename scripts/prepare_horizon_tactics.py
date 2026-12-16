@@ -1018,3 +1018,186 @@ edit(m,r'    << ",\"defense_lab_v\":1"',r'''    << ",\"playground_v\":1"
     << ",\"playground_opponent\":" << hzPlayOpponent
     << ",\"defense_lab_v\":1"''')
 print("Football Playground A: opt-in real native match drills, parked non-participants, reset acknowledgement.")
+
+
+# Fluid Mechanics I: independent action aim, deterministic receiver commitment,
+# contextual crossing and predictive lead. Never bypass native contact checks.
+edit(m,"  int playgroundMode=0;",r'''  int fluidEnabled=1, fluidAssist=75, fluidCone=25, fluidBuffer=350;
+  int playgroundMode=0;''')
+edit(m,"                  playgroundReset=reset;",r'''                  playgroundReset=reset;
+                  int enabled, assist, cone, buffer;
+                  if(in>>enabled>>assist>>cone>>buffer) {
+                    fluidEnabled=enabled==1;
+                    fluidAssist=std::clamp(assist,0,100);
+                    fluidCone=std::clamp(cone,5,60);
+                    fluidBuffer=std::clamp(buffer,150,700);
+                  }''')
+edit(rh,"bool HorizonEvolutionEnabled();",r'''bool HorizonEvolutionEnabled();
+bool HorizonFluidEnabled();
+int HorizonFluidAssist();
+int HorizonFluidCone();
+int HorizonFluidBuffer();
+bool HorizonPlaygroundFrozen(Player* p);''')
+edit(m,"bool HorizonTouchSwipe() { return hzTouch.swipe; }",r'''bool HorizonTouchSwipe() { return hzTouch.swipe; }
+bool HorizonFluidEnabled() {
+  return hzTouch.fluidEnabled && hzTouch.evolution && hzTouch.mode>0 &&
+         std::getenv("FOOTBALL_EMBEDDED");
+}
+int HorizonFluidAssist() {return hzTouch.fluidAssist;}
+int HorizonFluidCone() {return hzTouch.fluidCone;}
+int HorizonFluidBuffer() {return hzTouch.fluidBuffer;}''')
+edit(hh,"  Vector3 horizonPreparedAim=Vector3(0);",r'''  Vector3 horizonPreparedAim=Vector3(0);
+  int hzFluidReceiver=-2;
+  bool hzFluidCross=false;
+  long long hzFluidSolveUs=0;
+  Vector3 hzFluidDirection=Vector3(0);
+public:
+  int GetFluidReceiver() const {return hzFluidReceiver;}
+  bool GetFluidCross() const {return hzFluidCross;}
+  long long GetFluidSolveUs() const {return hzFluidSolveUs;}
+  Vector3 GetFluidDirection() const {return hzFluidDirection;}
+protected:''')
+edit(hc,'#include "humancontroller.hpp"','#include "humancontroller.hpp"\n#include <chrono>')
+edit(hc,"static float HorizonGroundPassCharge(int ms) {",r'''// Select with raw intended direction, not the animation-facing direction.
+static Player* HorizonFluidSelect(Match* match,Player* p,e_FunctionType type,
+    const Vector3& aim,float power,bool& cross,Vector3& resolved) {
+  cross=false;
+  resolved=aim.Get2D().GetNormalized(p->GetBodyDirectionVec().Get2D());
+  if(HorizonFluidAssist()==0) return nullptr;
+  const Vector3 origin=p->GetPosition().Get2D();
+  const float sign=-p->GetTeam()->GetSide();
+  const bool through=type==e_FunctionType_LongPass;
+  const bool high=type==e_FunctionType_HighPass;
+  const float cone=HorizonFluidCone()*pi/180.f;
+  const bool flank=std::abs(origin.coords[1])>pitchHalfH-11.f &&
+                    origin.coords[0]*sign>pitchHalfW-28.f;
+  // In advanced wide areas, a plain lob while running down the line can
+  // mean cross. Strong explicit inward/backward aim always takes precedence.
+  const bool crossCandidate=high && flank && resolved.coords[0]*sign>0.72f &&
+                             std::abs(resolved.coords[1])<0.55f;
+  std::vector<Player*> mates, opponents;
+  p->GetTeam()->GetActivePlayers(mates);
+  match->GetTeam(1-p->GetTeamID())->GetActivePlayers(opponents);
+  Player* best=nullptr;
+  float bestScore=1e6f;
+  Vector3 bestPoint(0);
+  const float desired=std::clamp(power*60.f,4.f,60.f);
+  for(auto* q:mates) {
+    if(q==p || HorizonPlaygroundFrozen(q) || !q->IsActive()) continue;
+    const Vector3 pos=q->GetPosition().Get2D();
+    const Vector3 v=q->GetMovement().Get2D();
+    const float dist=(pos-origin).GetLength();
+    if(dist<1.f || dist>65.f) continue;
+    const float flight=std::clamp(dist/(high?17.f:22.f),0.15f,1.6f);
+    Vector3 point=pos+v*(through?flight:std::min(flight,0.65f));
+    point.coords[0]=std::clamp(point.coords[0],-pitchHalfW+1.f,pitchHalfW-1.f);
+    point.coords[1]=std::clamp(point.coords[1],-pitchHalfH+1.f,pitchHalfH-1.f);
+    const Vector3 delta=point-origin;
+    const float angle=std::abs(delta.GetNormalized(resolved).GetAngle2D(resolved));
+    const bool box=pos.coords[0]*sign>pitchHalfW-20.f && std::abs(pos.coords[1])<20.f &&
+                   q->GetFormationEntry().role!=e_PlayerRole_GK;
+    const bool asCross=crossCandidate && box;
+    if(!asCross && angle>cone) continue;
+    float space=12.f;
+    for(auto* o:opponents) if(!HorizonPlaygroundFrozen(o))
+      space=std::min(space,(o->GetPosition().Get2D()-point).GetLength());
+    float score=angle/std::max(cone,0.01f)*1.8f +
+      std::abs(dist-desired)/std::max(12.f,desired)*0.55f;
+    if(through) score-=0.32f*std::clamp(v.GetDotProduct(resolved)/6.f,0.f,1.f)
+                     +0.15f*std::clamp(space/6.f,0.f,1.f);
+    if(asCross) score=0.12f+0.025f*std::abs(pos.coords[1])+
+                          0.025f*std::abs(pos.coords[0]*sign-(pitchHalfW-9.f))-
+                          0.12f*std::clamp(space/5.f,0.f,1.f);
+    if(score<bestScore || (score==bestScore && best && q->GetID()<best->GetID())) {
+      best=q;bestScore=score;bestPoint=point;cross=asCross;
+    }
+  }
+  if(best && cross) resolved=(bestPoint-origin).GetNormalized(resolved);
+  return best;
+}
+static float HorizonGroundPassCharge(int ms) {''')
+# Commit raw joystick intention on release, while body movement remains native.
+edit(hc,"        horizonPreparedAim=currentDirection;",r'''        horizonPreparedAim=HorizonFluidEnabled() && hid->GetDirection().GetLength()>0.15f ?
+          hid->GetDirection().GetNormalized(currentDirection) : currentDirection;''')
+edit(hc,"    hzResponseReleased=hzResponseQueued=false;\n    hzPressMs=hzReleaseMs=hzQueueMs=0;\n  }",r'''    hzResponseReleased=hzResponseQueued=false;
+    hzPressMs=hzReleaseMs=hzQueueMs=0;
+    hzFluidReceiver=-2; hzFluidCross=false; hzFluidSolveUs=0; hzFluidDirection=Vector3(0);
+  }''')
+edit(hc,"  hzResponseReleased=hzResponseQueued=false;\n  hzPressMs=hzReleaseMs=hzQueueMs=0;\n  actionButton",r'''  hzResponseReleased=hzResponseQueued=false;
+  hzPressMs=hzReleaseMs=hzQueueMs=0;
+  hzFluidReceiver=-2; hzFluidCross=false; hzFluidSolveUs=0; hzFluidDirection=Vector3(0);
+  actionButton''')
+# Extend the measured response path from locked player mode to team touch.
+edit(hc,'team->HasHorizonCareerControl() && !match->IsInSetPiece()', '(team->HasHorizonCareerControl() || HorizonFluidEnabled()) && !match->IsInSetPiece()',expected=3)
+# Keep imminent one-touch requests alive, but expire stale fluid requests.
+edit(hc,"(actionBufferTime_ms > 2000 ||",r'''(actionBufferTime_ms > ((HorizonFluidEnabled() && !hzAnticipation &&
+         !CastPlayer()->TouchPending()) ? HorizonFluidBuffer() : 2000) ||''')
+# Set the existing engine's forcedTargetPlayer on each committed pass command.
+# The receiver identity is cached across requeue calls; no per-frame target jumping.
+p=Path(hc);s=p.read_text()
+start=s.index("      } else if (actionButton == e_ButtonFunction_ShortPass) {")
+end=s.index("      } else if (actionButton == e_ButtonFunction_Shot) {",start)
+chunk=s[start:end]
+anchor="        AI_GetPass(CastPlayer(), command.desiredFunctionType, command.touchInfo.inputDirection,"
+assert chunk.count(anchor)==3
+prefix=r'''        if(touchCharge && HorizonFluidEnabled() && !match->IsInSetPiece()) {
+          if(hzFluidReceiver==-2) {
+            const auto begin=std::chrono::steady_clock::now();
+            auto* receiver=HorizonFluidSelect(match,CastPlayer(),command.desiredFunctionType,
+                command.touchInfo.inputDirection,command.touchInfo.inputPower,hzFluidCross,hzFluidDirection);
+            hzFluidReceiver=receiver?receiver->GetID():-1;
+            hzFluidSolveUs=std::chrono::duration_cast<std::chrono::microseconds>(
+                std::chrono::steady_clock::now()-begin).count();
+            printf("[hz fluid] press=%lu receiver=%d cross=%d solve_us=%lld\n",
+                   hzPressMs,hzFluidReceiver,int(hzFluidCross),hzFluidSolveUs);
+          }
+          if(hzFluidReceiver>=0) {
+            auto* receiver=team->GetPlayer(hzFluidReceiver);
+            if(receiver && receiver->IsActive() && !HorizonPlaygroundFrozen(receiver)) {
+              command.touchInfo.forcedTargetPlayer=receiver;
+              command.touchInfo.inputDirection=hzFluidDirection;
+            }
+          }
+        }
+'''
+chunk=chunk.replace(anchor,prefix+anchor)
+assert chunk.count("command.touchInfo.targetPlayer);")==2
+chunk=chunk.replace("command.touchInfo.targetPlayer);","command.touchInfo.targetPlayer, command.touchInfo.forcedTargetPlayer);")
+assert chunk.count("command.touchInfo.targetPlayer, nullptr, command.touchInfo.loftedThrough);")==1
+chunk=chunk.replace("command.touchInfo.targetPlayer, nullptr, command.touchInfo.loftedThrough);",
+                    "command.touchInfo.targetPlayer, command.touchInfo.forcedTargetPlayer, command.touchInfo.loftedThrough);")
+p.write_text(s[:start]+chunk+s[end:])
+# Preserve charge semantics on a locked target instead of using the original
+# forced-set-piece full-power override. AI and original retain their behavior.
+af="src/onthepitch/AIsupport/AIfunctions.cpp"
+edit(af,'#include "../match.hpp"','#include "../match.hpp"\n#include "../horizon_rhythm.hpp"')
+edit(af,"  assert(forcedTargetPlayer != player);",r'''  const bool hzLocked=forcedTargetPlayer && HorizonFluidEnabled() && player->GetExternalController() &&
+    !player->GetTeam()->GetMatch()->IsInSetPiece() && !HorizonPlaygroundFrozen(forcedTargetPlayer);
+  assert(forcedTargetPlayer != player);''')
+edit(af,"    autoTarget = forcedTargetPlayer->GetPosition() +",r'''    if(hzLocked && (passType==e_FunctionType_LongPass || loftedThrough))
+      passDuration=std::clamp((forcedTargetPlayer->GetPosition()-playerPos).GetLength()/22.f,0.30f,1.5f);
+    autoTarget = forcedTargetPlayer->GetPosition() +''')
+edit(af,"    adaptedAutoDirectionBias = 1.0;\n    adaptedAutoPowerBias = 1.0;",r'''    adaptedAutoDirectionBias = hzLocked ? 0.60f+0.40f*HorizonFluidAssist()/100.f : 1.f;
+    adaptedAutoPowerBias = hzLocked && passType==e_FunctionType_ShortPass ? autoPowerBias : 1.f;''')
+# Through balls to moving runners use their motion rather than a fixed forward
+# offset; the existing native contact, error and ball physics still apply.
+edit(af,"    offset = Vector3(-player->GetTeam()->GetSide() * targetDistance * 0.2f, 0, 0);",r'''    offset = Vector3(-player->GetTeam()->GetSide() * targetDistance * 0.2f, 0, 0);
+    if(hzLocked && forcedTargetPlayer->GetMovement().Get2D().GetLength()>1.2f)
+      offset=forcedTargetPlayer->GetMovement().Get2D()*std::clamp(targetDistance/70.f,0.10f,0.45f);''')
+# Expose native intent and selector duration in the same snapshot as input.
+edit(m,"  Vector3 hzAim(0);",r'''  Vector3 hzAim(0),hzFluidAim(0);
+  int hzFluidTarget=-2; bool hzFluidCrossing=false; long long hzFluidUs=0;''')
+edit(m,"      hzIncoming=HorizonIncomingBall(this,gamer->GetSelectedPlayer());",r'''      hzIncoming=HorizonIncomingBall(this,gamer->GetSelectedPlayer());
+      hzFluidTarget=hc->GetFluidReceiver();
+      hzFluidCrossing=hc->GetFluidCross();
+      hzFluidUs=hc->GetFluidSolveUs();
+      hzFluidAim=hc->GetFluidDirection();''')
+edit(m,r'    << ",\"playground_v\":1"',r'''    << ",\"fluid_v\":1"
+    << ",\"fluid_active\":" << (HorizonFluidEnabled()?"true":"false")
+    << ",\"fluid_values\":[" << HorizonFluidAssist() << ',' << HorizonFluidCone() << ',' << HorizonFluidBuffer() << ']'
+    << ",\"fluid_target\":" << hzFluidTarget
+    << ",\"fluid_cross\":" << (hzFluidCrossing?"true":"false")
+    << ",\"fluid_solver_us\":" << hzFluidUs
+    << ",\"fluid_aim\":[" << hzFluidAim.coords[0] << ',' << hzFluidAim.coords[1] << ']'
+    << ",\"playground_v\":1"''')
+print("Fluid I: action intent independent of facing, committed receiver, contextual cross and timing telemetry.")
