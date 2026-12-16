@@ -1718,3 +1718,142 @@ edit(m,"    << \",\\\"team_switch_ack\\\":\" << hzSwitchSeen",r'''    << ",\"tea
       return id;
     })()''')
 print("Feel I native: fixed simulation clock, switch preview and opt-in authenticated loopback transport.")
+
+
+# Feel of Football II — Gameplay. Built on the Feel I native source.
+# Default on in touch Evolution, optional final wire value; Original unchanged.
+edit(m,"  int fluidCollective=1, fluidSupport=65, fluidRuns=55;",
+     "  int fluidCollective=1, fluidSupport=65, fluidRuns=55;\n  int feelGameplay=1;")
+edit(m,"                        fluidRuns=std::clamp(runs,0,100);",r'''                        fluidRuns=std::clamp(runs,0,100);
+                        int gameplay;
+                        if(in>>gameplay) feelGameplay=gameplay==1;''')
+edit(rh,"bool HorizonFluidCollectiveEnabled();",r'''bool HorizonFluidCollectiveEnabled();
+bool HorizonFeelGameplayEnabled();''')
+edit(m,"bool HorizonFluidCollectiveEnabled() {return HorizonFluidEnabled() && hzTouch.fluidCollective;}",r'''bool HorizonFluidCollectiveEnabled() {return HorizonFluidEnabled() && hzTouch.fluidCollective;}
+bool HorizonFeelGameplayEnabled() {return HorizonFluidEnabled() && hzTouch.feelGameplay;}''')
+# Research findings: keep triangle roles, reduce marginal pass preference.
+edit(el,"      if (progressiveCandidate || supportCandidate || recycle || hzLinkCandidate) {",
+     "      if (progressiveCandidate || supportCandidate || recycle || (hzLinkCandidate && (!HorizonFeelGameplayEnabled() || mateSit.spaceRating>0.55f))) {")
+edit(el,"        if(hzLinkCandidate && mateRating.passRating>0.45f) {",
+     "        if(hzLinkCandidate && mateRating.passRating>(HorizonFeelGameplayEnabled()?0.70f:0.45f)) {")
+edit(el,"mateRating.supportRating+=0.10f*HorizonFluidSupport()/100.f*",
+     "mateRating.supportRating+=(HorizonFeelGameplayEnabled()?0.035f:0.10f)*HorizonFluidSupport()/100.f*")
+edit(tc,"horizonOpportunity>0.28f+0.24f*(1.f-HorizonFluidRuns()/100.f) &&\n      tempo>0.48f",
+     "horizonOpportunity>(HorizonFeelGameplayEnabled()?0.18f:0.28f)+(HorizonFeelGameplayEnabled()?0.18f:0.24f)*(1.f-HorizonFluidRuns()/100.f) &&\n      tempo>(HorizonFeelGameplayEnabled()?0.38f:0.48f)")
+edit(tc,"if(baseDist>17.f) continue;","if(baseDist>((slot==2 && HorizonFeelGameplayEnabled())?21.f:17.f)) continue;")
+# Dribble intelligence: alter only a legal, already selected ground
+# BallControl contact. Scale the native outgoing touch relative to the
+# outgoing body motion, never teleport, widen contact radius or retain ball.
+edit(u,"        if (player->GetDebug() && bumpyRideBias > 0.01f)\n          printf(\"bumpyridebias (ballcontrol): %f\\n\", bumpyRideBias);",r'''        if(HorizonFeelGameplayEnabled() && CastPlayer()->GetExternalController() &&
+            team->GetID()==0 && !match->IsInSetPiece() &&
+            match->GetBall()->Predict(0).coords[2]<0.35f &&
+            bumpyRideBias<0.65f &&
+            !(currentAnim->originatingCommand.modifier & e_PlayerCommandModifier_KnockOn)) {
+          const Vector3 motion=CalculateOutgoingMovement(currentAnim->positions).Get2D();
+          const float speed=motion.GetLength();
+          const float requested=currentAnim->originatingCommand.desiredVelocityFloat;
+          const float sprint=std::clamp((requested-dribbleVelocity)/
+                                       std::max(0.1f,sprintVelocity-dribbleVelocity),0.f,1.f);
+          const float skill=std::clamp(CastPlayer()->GetStat("technical_ballcontrol"),0.f,1.f);
+          const float proximity=CastPlayer()->GetClosestOpponentDistance();
+          const float turning=1.f-std::clamp(motion.GetNormalized(spatialState.directionVec)
+              .GetDotProduct(spatialState.directionVec),0.f,1.f);
+          const float control=(1.f-sprint)*(0.10f+0.10f*skill+0.10f*turning);
+          const Vector3 relative=touchVec.Get2D()-motion;
+          Vector3 correction=-relative*control;
+          // Straight, open sprint touches travel slightly farther; a close
+          // defender or sharp turn does not receive artificial assistance.
+          if(sprint>0.8f && speed>dribbleVelocity && proximity>3.f && turning<0.15f)
+            correction+=motion.GetNormalized(spatialState.directionVec)*0.45f*sprint;
+          correction.NormalizeMax(0.9f*(1.f-bumpyRideBias));
+          touchVec+=correction;
+        }
+        if (player->GetDebug() && bumpyRideBias > 0.01f)
+          printf("bumpyridebias (ballcontrol): %f\n", bumpyRideBias);''')
+# Human steering: avoid artificial instant reversal at full sprint.
+# A turn trades speed for agility before native animation selection; no
+# change to joystick aim used by pass/shot, no new movement smoothing lag.
+edit(hc,"    assert(rawInputDirection.GetLength() > 0.001f);",r'''    if(HorizonFeelGameplayEnabled() && hid->GetIdentifier()=="horizon-touch" &&
+        match->IsInPlay() && !match->IsInSetPiece() && CastPlayer()->HasPossession() &&
+        player->GetFloatVelocity()>dribbleVelocity) {
+      const float alignment=player->GetMovement().Get2D().GetNormalized(player->GetDirectionVec())
+          .GetDotProduct(rawInputDirection.GetNormalized(player->GetDirectionVec()));
+      const float sharp=std::clamp((0.65f-alignment)/1.65f,0.f,1.f);
+      if(sharp>0.f) {
+        const float agile=std::clamp(CastPlayer()->GetStat("technical_dribble"),0.f,1.f);
+        const float turnCap=dribbleVelocity+(runSpeed-dribbleVelocity)*
+             (1.f-sharp*(0.55f-0.20f*agile));
+        rawInputVelocityFloat=std::min(rawInputVelocityFloat,turnCap);
+      }
+    }
+    assert(rawInputDirection.GetLength() > 0.001f);''')
+# AI defensive commitment: allow actual tackle animation and recovery to
+# finish; avoid repeated speculative pokes when the carrier shields the ball.
+# Human tackle, loose balls and goal-mouth emergencies stay on native policy.
+pc="src/onthepitch/player/controller/playercontroller.cpp"
+ph="src/onthepitch/player/controller/playercontroller.hpp"
+edit(pc,'#include "playercontroller.hpp"','#include "playercontroller.hpp"\n#include "../../horizon_rhythm.hpp"\n#include <algorithm>')
+edit(ph,"  bool hasBestChanceOfPossession;","  bool hasBestChanceOfPossession;\n  unsigned long hzLastCommittedTackle=0;")
+edit(pc,"void PlayerController::_InterfereCommand(PlayerCommandQueue& commandQueue, bool byAnyMeans) {",r'''void PlayerController::_InterfereCommand(PlayerCommandQueue& commandQueue, bool byAnyMeans) {
+  if(HorizonFeelGameplayEnabled() && !CastPlayer()->GetExternalController() &&
+      !byAnyMeans && match->IsInPlay() && !match->IsInSetPiece() &&
+      CastPlayer()->GetFormationEntry().role!=e_PlayerRole_GK) {
+    const auto now=match->GetActualTime_ms();
+    if(hzLastCommittedTackle>now) hzLastCommittedTackle=0;
+    const auto fn=CastPlayer()->GetCurrentFunctionType();
+    if(fn==e_FunctionType_Interfere || fn==e_FunctionType_Sliding)
+      hzLastCommittedTackle=now;
+    auto* carrier=oppTeam->GetDesignatedTeamPossessionPlayer();
+    if(carrier && carrier->HasUniquePossession() &&
+        carrier->GetPosition().coords[0]*team->GetSide()<32.f) {
+      const Vector3 pos=player->GetPosition().Get2D();
+      const Vector3 ball=match->GetBall()->Predict(100).Get2D();
+      const Vector3 toBall=ball-pos;
+      const Vector3 toCarrier=carrier->GetPosition().Get2D()-pos;
+      const float reach=toBall.GetLength();
+      const float alignment=player->GetDirectionVec().GetDotProduct(
+          toBall.GetNormalized(player->GetDirectionVec()));
+      const float skill=std::clamp(CastPlayer()->GetStat("technical_standingtackle"),0.f,1.f);
+      const bool exposed=reach<1.05f && reach+0.12f<toCarrier.GetLength();
+      // Do not prevent an ongoing legal contact or punish a clearly exposed ball.
+      if(!exposed && !CastPlayer()->TouchPending() &&
+          ((hzLastCommittedTackle>0 && now-hzLastCommittedTackle<static_cast<unsigned long>(240.f-100.f*skill)) ||
+           (reach>1.35f && alignment<0.45f) ||
+           (reach>1.6f && CouldWinABallDuelLikeliness()<0.45f))) return;
+    }
+  }''')
+# Shoulder battles: reduce native side-snapping only during legal close
+# parallel running, while retaining separation, tackling and foul checks.
+edit(m,"      // make players snap to the side of opponents (rather, just a bit in front of them too)",r'''      float hzShoulderSnap=0.3f;
+      if(HorizonFeelGameplayEnabled() && IsInPlay() && !IsInSetPiece() &&
+          p1->GetTeamID()!=p2->GetTeamID() &&
+          !p1->TouchPending() && !p2->TouchPending() &&
+          p1movement.GetLength()>1.5f && p2movement.GetLength()>1.5f &&
+          p1movement.GetNormalized().GetDotProduct(p2movement.GetNormalized())>0.65f)
+        hzShoulderSnap=0.13f;
+      // make players snap to the side of opponents (rather, just a bit in front of them too)''')
+edit(m,'(p2side - p1pos).GetNormalizedMax(0.01f) * p1->GetStat("physical_balance") * 0.3f;',
+       '(p2side - p1pos).GetNormalizedMax(0.01f) * p1->GetStat("physical_balance") * hzShoulderSnap;')
+edit(m,'(p1side - p2pos).GetNormalizedMax(0.01f) * p2->GetStat("physical_balance") * 0.3f;',
+       '(p1side - p2pos).GetNormalizedMax(0.01f) * p2->GetStat("physical_balance") * hzShoulderSnap;')
+# Attacking quality: don't let a routine pass always outrank a high-quality
+# close shot. Preserve panic clearance priority and existing shot odds.
+edit(el,"  if (bestMateRating.player != 0) {\n    _AddPass(commandQueue, bestMateRating.player, bestMateRating.passType);\n  }",r'''  const auto hzAttackStart=commandQueue.size();
+  if (bestMateRating.player != 0) {
+    _AddPass(commandQueue, bestMateRating.player, bestMateRating.passType);
+  }''')
+edit(el,"    if (odds + random(0.0f, 0.28f) > shotThreshold) {",r'''    const float hzGoalGap=(Vector3(pitchHalfW*-team->GetSide(),0,0)-player->GetPosition()).GetLength();
+    const bool hzGoodShot=HorizonFeelGameplayEnabled() && match->IsInPlay() && !match->IsInSetPiece() &&
+      hzGoalGap<19.f && std::abs(player->GetPosition().coords[1])<13.f &&
+      odds>0.57f && (bestMateRating.player==nullptr || odds+0.12f>bestMateRating.passRating);
+    if (hzGoodShot || odds + random(0.0f, 0.28f) > shotThreshold) {''')
+edit(el,"      commandQueue.push_back(command);\n    }\n  }\n\n  e_Velocity enumVelocity",r'''      if(hzGoodShot) commandQueue.insert(commandQueue.begin()+hzAttackStart,command);
+      else commandQueue.push_back(command);
+    }
+  }
+
+  e_Velocity enumVelocity''')
+edit(m,r'    << ",\"feel_v\":1"',r'''    << ",\"feel_v\":1"
+    << ",\"feel_gameplay_v\":1"
+    << ",\"feel_gameplay_active\":" << (HorizonFeelGameplayEnabled()?"true":"false")''')
+print("Feel II Gameplay: safe contact dribbling, directional speed tradeoff, tackle recovery, shoulder duels, collective calibration and quality shot priority.")
