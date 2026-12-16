@@ -1202,3 +1202,180 @@ edit(m,r'    << ",\"playground_v\":1"',r'''    << ",\"fluid_v\":1"
     << ",\"fluid_aim\":[" << hzFluidAim.coords[0] << ',' << hzFluidAim.coords[1] << ']'
     << ",\"playground_v\":1"''')
 print("Fluid I: action intent independent of facing, committed receiver, contextual cross and timing telemetry.")
+
+
+# Fluid Mechanics II A: preindexed animation candidates, early safe transitions
+# and quicker recovery after completed contacts. Never skip the touch solver.
+edit(m,"  int fluidEnabled=1, fluidAssist=75, fluidCone=25, fluidBuffer=350;",
+r'''  int fluidEnabled=1, fluidAssist=75, fluidCone=25, fluidBuffer=350;
+  int fluidFlow=1;''')
+edit(m,"                    fluidBuffer=std::clamp(buffer,150,700);",
+r'''                    fluidBuffer=std::clamp(buffer,150,700);
+                    int flow;
+                    if(in>>flow) fluidFlow=flow==1;''')
+edit(rh,"bool HorizonFluidEnabled();",r'''bool HorizonFluidEnabled();
+bool HorizonFluidFlowEnabled();
+unsigned long HorizonFluidFlowAttempts();
+unsigned long HorizonFluidFlowSelections();
+long long HorizonFluidFlowSelectUs();''')
+edit(m,"int HorizonFluidAssist() {return hzTouch.fluidAssist;}",r'''bool HorizonFluidFlowEnabled() {return HorizonFluidEnabled() && hzTouch.fluidFlow;}
+int HorizonFluidAssist() {return hzTouch.fluidAssist;}''')
+# Exact function-type index: precompute only the same first predicate that
+# CrudeSelection already uses. Preserve order and every subsequent filter.
+ac="src/onthepitch/player/humanoid/animcollection.cpp"
+ah="src/onthepitch/player/humanoid/animcollection.hpp"
+edit(ah,'#include "../../../gamedefines.hpp"','#include "../../../gamedefines.hpp"\n#include <map>')
+edit(ah,"  bool byFunctionType;\n  e_FunctionType functionType;",r'''  bool byFunctionType;
+  bool hzIndexed=false;
+  e_FunctionType functionType;''')
+edit(ah,"  void CrudeSelection(DataSet& dataSet, const CrudeSelectionQuery& query);",r'''  void CrudeSelection(DataSet& dataSet, const CrudeSelectionQuery& query);
+  void HorizonWarmActionIndex();''')
+edit(ah,"  std::vector<Animation*> animations;",r'''  std::vector<Animation*> animations;
+  std::map<e_FunctionType,std::vector<int>> hzActionIndex;
+  std::size_t hzActionIndexSize=0;''')
+edit(ac,"  animations.clear();","  animations.clear();\n  hzActionIndex.clear(); hzActionIndexSize=0;")
+edit(ac,"void AnimCollection::CrudeSelection(DataSet& dataSet, const CrudeSelectionQuery& query) {",
+r'''void AnimCollection::HorizonWarmActionIndex() {
+  if(hzActionIndexSize==animations.size() && !hzActionIndex.empty()) return;
+  hzActionIndex.clear();
+  const e_FunctionType types[]={e_FunctionType_ShortPass,e_FunctionType_HighPass,e_FunctionType_Shot};
+  for(auto type:types) {
+    auto& ids=hzActionIndex[type];
+    for(std::size_t i=0;i<animations.size();++i)
+      if(_CheckFunctionType(animations[i]->GetAnimType(),type)) ids.push_back(static_cast<int>(i));
+  }
+  hzActionIndexSize=animations.size();
+}
+void AnimCollection::CrudeSelection(DataSet& dataSet, const CrudeSelectionQuery& query) {''')
+edit(ac,"  int animSize = animations.size();\n\n  for (int i = 0; i < animSize; i++) {",
+r'''  const std::vector<int>* indexed=nullptr;
+  if(query.hzIndexed && query.byFunctionType) {
+    HorizonWarmActionIndex();
+    auto it=hzActionIndex.find(query.functionType);
+    if(it!=hzActionIndex.end()) indexed=&it->second;
+  }
+  const int animSize=static_cast<int>(indexed?indexed->size():animations.size());
+  for(int slot=0;slot<animSize;++slot) {
+    const int i=indexed?indexed->at(slot):slot;''')
+# Per-humanoid safe scheduling; don't change AI, set pieces, trip or special states.
+uh="src/onthepitch/player/humanoid/humanoid.hpp"
+edit(u,'#include "humanoid.hpp"','#include "humanoid.hpp"\n#include "../controller/humancontroller.hpp"\n#include "../../horizon_rhythm.hpp"\n#include <chrono>')
+edit(u,"void Humanoid::Process() {",r'''namespace {
+unsigned long hzFlowAttempts=0,hzFlowSelections=0;
+long long hzFlowSelectUs=0;
+bool hzIsAttack(e_FunctionType f) {
+  return f==e_FunctionType_ShortPass || f==e_FunctionType_LongPass ||
+         f==e_FunctionType_HighPass || f==e_FunctionType_Shot;
+}
+bool hzIsReception(e_FunctionType f) {
+  return f==e_FunctionType_Trap || f==e_FunctionType_BallControl;
+}
+}
+unsigned long HorizonFluidFlowAttempts(){return hzFlowAttempts;}
+unsigned long HorizonFluidFlowSelections(){return hzFlowSelections;}
+long long HorizonFluidFlowSelectUs(){return hzFlowSelectUs;}
+void Humanoid::Process() {''')
+edit(u,"  bool mayReQueue = allowReQueue;",r'''  const bool hzFlow=HorizonFluidFlowEnabled() && CastPlayer()->GetExternalController() &&
+      team->GetID()==0 && match->IsInPlay() && !match->IsInSetPiece() &&
+      match->GetBallRetainer()==nullptr &&
+      currentAnim->anim->GetVariable("incoming_special_state").empty() &&
+      currentAnim->anim->GetVariable("outgoing_special_state").empty();
+  HumanController* hzHuman=nullptr;
+  if(hzFlow) {
+    auto* candidate=static_cast<HumanController*>(CastPlayer()->GetExternalController());
+    if(candidate->GetHIDevice()->GetIdentifier()=="horizon-touch") hzHuman=candidate;
+  }
+  if(hzHuman) anims->HorizonWarmActionIndex();
+  const bool hzPrepared=hzHuman && hzHuman->HasHorizonPreparedAction();
+  const bool hzNear=hzPrepared && (CastPlayer()->HasPossession() ||
+      HorizonIncomingBall(match,CastPlayer()) ||
+      (match->GetBall()->Predict(100).Get2D()-spatialState.position).GetLength()<2.5f);
+  const bool hzEarlyAction=hzNear &&
+      (currentAnim->functionType==e_FunctionType_Movement ||
+       (hzIsReception(currentAnim->functionType) && TouchPending()));
+  const bool hzAfterContact=hzHuman && hzIsAttack(currentAnim->functionType) &&
+      currentAnim->touchFrame>=0 && !TouchPending() &&
+      currentAnim->frameNum>=currentAnim->touchFrame+8 &&
+      currentAnim->frameNum+6<currentAnim->anim->GetEffectiveFrameCount() &&
+      match->GetActualTime_ms()>=CastPlayer()->GetLastTouchTime_ms() &&
+      match->GetActualTime_ms()-CastPlayer()->GetLastTouchTime_ms()<350 &&
+      CastPlayer()->GetLastTouchType()==e_TouchType_Intentional_Kicked &&
+      ((match->GetActualTime_ms()%20)==0);
+  bool mayReQueue = allowReQueue;''')
+edit(u,"    if (!frameNumPredicate)\n      mayReQueue = false;",
+r'''    if(hzEarlyAction || hzAfterContact) frameNumPredicate=true;
+    if (!frameNumPredicate)
+      mayReQueue = false;''')
+edit(u,"    if (((currentAnim->functionType == e_FunctionType_Movement && !CastPlayer()->HasPossession() &&",
+r'''    if ((hzAfterContact || ((currentAnim->functionType == e_FunctionType_Movement && !CastPlayer()->HasPossession() &&''')
+edit(u,"         (currentAnim->functionType == e_FunctionType_BallControl && TouchPending())) &&",
+r'''         (currentAnim->functionType == e_FunctionType_BallControl && TouchPending()))) &&''')
+edit(u,"      found = SelectAnim(command, interruptAnim, preferPassAndShot);",r'''      const bool hzTimed=hzHuman && hzIsAttack(command.desiredFunctionType);
+      if(hzTimed) {
+        ++hzFlowAttempts;
+        const auto t=std::chrono::steady_clock::now();
+        found=SelectAnim(command,interruptAnim,preferPassAndShot);
+        hzFlowSelectUs=std::chrono::duration_cast<std::chrono::microseconds>(
+            std::chrono::steady_clock::now()-t).count();
+        if(found) {
+          ++hzFlowSelections;
+          printf("[hz flow] selected t=%lu type=%d select_us=%lld early=%d\n",
+                 match->GetActualTime_ms(),int(command.desiredFunctionType),hzFlowSelectUs,int(hzEarlyAction));
+        }
+      } else found = SelectAnim(command, interruptAnim, preferPassAndShot);''')
+# Allow only movement after a completed actual kick, with normal blending,
+# and keep all original geometric/animation checks for the selected clip.
+edit(u,"    if (currentAnim->functionType != e_FunctionType_Movement &&\n        command.desiredFunctionType == e_FunctionType_Movement)\n      return false;",
+r'''    const bool hzRecovery=HorizonFluidFlowEnabled() && CastPlayer()->GetExternalController() &&
+      team->GetID()==0 && !match->IsInSetPiece() && hzIsAttack(currentAnim->functionType) &&
+      currentAnim->touchFrame>=0 && currentAnim->frameNum>=currentAnim->touchFrame+8 &&
+      CastPlayer()->GetLastTouchType()==e_TouchType_Intentional_Kicked &&
+      match->GetActualTime_ms()>=CastPlayer()->GetLastTouchTime_ms() &&
+      match->GetActualTime_ms()-CastPlayer()->GetLastTouchTime_ms()<350;
+    if (currentAnim->functionType != e_FunctionType_Movement &&
+        command.desiredFunctionType == e_FunctionType_Movement && !hzRecovery)
+      return false;''')
+# Opt into the exact index only for fluid human action queries.
+edit(u,"  query.byFunctionType = true;\n  query.functionType = command.desiredFunctionType;",
+r'''  query.byFunctionType = true;
+  query.hzIndexed=HorizonFluidFlowEnabled() && command.hzHumanResponse &&
+                  hzIsAttack(command.desiredFunctionType);
+  query.functionType = command.desiredFunctionType;''')
+# Expand existing strictly compatible early-contact preference from 3 to 6
+# candidates only under Fluid II, leaving native contact solver in charge.
+edit(u,"    for(auto it=dataSet.begin();it!=dataSet.end() && inspected<3;++it,++inspected) {",
+r'''    const int hzLimit=HorizonFluidFlowEnabled()?6:3;
+    for(auto it=dataSet.begin();it!=dataSet.end() && inspected<hzLimit;++it,++inspected) {''')
+# Let a new input be registered immediately after the previous kick.
+# Do not clear a newly started action merely because the old clip is playing.
+edit(hc,"      !CastPlayer()->TouchPending()) {\n    actionMode = 0;",
+r'''      !CastPlayer()->TouchPending() &&
+      !(HorizonFluidFlowEnabled() && hzPressMs>CastPlayer()->GetLastTouchTime_ms())) {
+    actionMode = 0;''',expected=2)
+# The defensive reset above is restored unchanged: it has no flow semantics.
+p=Path(hc);s=p.read_text()
+a=r'''      (functionType == e_FunctionType_Sliding || functionType == e_FunctionType_Interfere) &&
+      !CastPlayer()->TouchPending() &&
+      !(HorizonFluidFlowEnabled() && hzPressMs>CastPlayer()->GetLastTouchTime_ms())) {'''
+b=r'''      (functionType == e_FunctionType_Sliding || functionType == e_FunctionType_Interfere) &&
+      !CastPlayer()->TouchPending()) {'''
+assert s.count(a)==1
+p.write_text(s.replace(a,b))
+edit(hc,"  // A new action starts with an uncommitted gauge.",r'''  // Retire only the previously released action after its actual touch.
+  // A fresh edge on this tick can then be buffered by the original input path.
+  if(HorizonFluidFlowEnabled() && hid->GetIdentifier()=="horizon-touch" &&
+      actionMode==2 && hzResponseReleased && !CastPlayer()->TouchPending() &&
+      CastPlayer()->GetLastTouchType()==e_TouchType_Intentional_Kicked &&
+      CastPlayer()->GetLastTouchTime_ms()>=hzPressMs &&
+      CastPlayer()->GetLastTouchTime_ms()>=hzReleaseMs &&
+      match->GetActualTime_ms()-CastPlayer()->GetLastTouchTime_ms()<150) {
+    actionMode=0; gauge_ms=0; actionBufferTime_ms=0;
+  }
+  // A new action starts with an uncommitted gauge.''')
+edit(m,r'    << ",\"fluid_v\":1"',r'''    << ",\"fluid_v\":1"
+    << ",\"fluid_flow_v\":1"
+    << ",\"fluid_flow_active\":" << (HorizonFluidFlowEnabled()?"true":"false")
+    << ",\"fluid_flow_attempts\":" << HorizonFluidFlowAttempts()
+    << ",\"fluid_flow_selected\":" << HorizonFluidFlowSelections()
+    << ",\"fluid_flow_select_us\":" << HorizonFluidFlowSelectUs()''')
+print("Fluid II A: exact preindexed animation shortlist, bounded early transitions, post-kick input and native timing.")
