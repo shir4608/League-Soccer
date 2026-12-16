@@ -1,0 +1,41 @@
+name: Horizon Space and Pace Pilot
+on:
+  push:
+    branches: [horizon-space-pace-lab]
+    paths:
+      - '.github/workflows/horizon-space-pace.yml'
+      - 'scripts/horizon_space_pace.py'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  research:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 100
+    strategy:
+      fail-fast: false
+      matrix:
+        length: [110, 100, 95]
+        seed_case: [0, 1]
+    steps:
+      - uses: actions/checkout@v4
+      - name: Dependencies
+        run: bash scripts/setup_linux_deps.sh
+      - name: Prepare Build 27 space and pace experiment
+        run: |
+          python3 -m py_compile scripts/horizon_space_pace.py
+          python3 scripts/horizon_space_pace.py prepare --length ${{ matrix.length }} --width 72
+      - name: Compile Linux simulation
+        run: |
+          cmake -S . -B build-research -G Ninja -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=OFF
+          cmake --build build-research --parallel 2
+      - name: Run paired matches
+        run: python3 scripts/horizon_space_pace.py run --length ${{ matrix.length }} --width 72 --case ${{ matrix.seed_case }}
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: Space-Pace-${{ matrix.length }}-seed-${{ matrix.seed_case }}
+          path: |
+            research-output/
+            pitch-audit.txt
+          if-no-files-found: warn
