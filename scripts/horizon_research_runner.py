@@ -159,24 +159,24 @@ float ElizaController::GetIntentVelocity(float requested,float legacy,const Vect
   const bool assignedRun=tc->GetAttackingRunPlayer()==player && tc->GetEndApplyAttackingRun_ms()>now;
   const bool assignedPress=tc->GetTeamPressurePlayer()==player && tc->GetEndApplyTeamPressure_ms()>now;
   // Preserve ball acquisition, marking, set pieces, keeper and explicit runs.
-  if(!match->IsInPlay() || match->IsInSetPiece() || player->HasPossession() ||
-     player->GetFormationEntry().role==e_PlayerRole_GK ||
+  if(!match->IsInPlay() || match->IsInSetPiece() || CastPlayer()->HasPossession() ||
+     CastPlayer()->GetFormationEntry().role==e_PlayerRole_GK ||
      match->GetDesignatedPossessionPlayer()==player ||
      team->GetDesignatedTeamPossessionPlayer()==player ||
      assignedRun || assignedPress || d<8.f)
-    return record(tid,Exempt,legacy);
+    return record(tid,HorizonMovement::Exempt,legacy);
   const float ownBallX=ball.coords[0]*team->GetSide();
   const bool goalward=direction.coords[0]*team->GetSide()>0.30f;
   const bool emergency=!attack && goalward && (ownBallX>24.f || error>13.f);
-  if(emergency || (!attack && player->GetManMarkingID()!=-1 && d<16.f))
-    return record(tid,Recover,legacy);
+  if(emergency || (!attack && CastPlayer()->GetManMarkingID()!=-1 && d<16.f))
+    return record(tid,HorizonMovement::Recover,legacy);
   // Large displacement and actual attacking lanes still allow fast movement.
   const bool opportunity=attack && tc->GetHorizonOpportunity()>0.38f &&
       direction.coords[0]*-team->GetSide()>0.30f && d<28.f && error>5.f;
   if(opportunity && error>8.f)
-    return record(tid,Sprint,legacy);
+    return record(tid,HorizonMovement::Sprint,legacy);
   if(error>13.f)
-    return record(tid,Run,legacy);
+    return record(tid,HorizonMovement::Run,legacy);
   const int preset=HorizonTeamPreset(tid);
   const float press=preset>=0?HorizonTeamOrder(tid,HorizonTactics::Pressing)/4.f:0.5f;
   // A compact low block should reposition rather than chase. Do not suppress
@@ -185,14 +185,14 @@ float ElizaController::GetIntentVelocity(float requested,float legacy,const Vect
   const float holdRadius=0.40f+0.65f*calm;
   const float walkRadius=2.2f+2.6f*calm+(!attack?0.8f*(1.f-press):0.f);
   if(error<holdRadius)
-    return record(tid,Hold,std::min(legacy,idleVelocity));
+    return record(tid,HorizonMovement::Hold,std::min(legacy,idleVelocity));
   if(error<walkRadius && !opportunity)
-    return record(tid,Walk,std::min(legacy,walkVelocity));
+    return record(tid,HorizonMovement::Walk,std::min(legacy,walkVelocity));
   // Smoothly restore normal speed with position error; avoid a global speed cap.
   const float urgency=unit((error-walkRadius)/std::max(1.f,13.f-walkRadius));
   const float cap=walkVelocity+(sprintVelocity-walkVelocity)*urgency;
-  if(opportunity) return record(tid,Run,legacy);
-  return record(tid,Support,std::min(legacy,cap));
+  if(opportunity) return record(tid,HorizonMovement::Run,legacy);
+  return record(tid,HorizonMovement::Support,std::min(legacy,cap));
 }
 
 Vector3 ElizaController::GetSupportPosition(const MentalImage* mentalImage,''')
