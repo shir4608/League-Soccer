@@ -1,0 +1,364 @@
+name: Horizon Moments Lab Native
+on:
+  push:
+    branches: [horizon-moments-lab]
+    paths:
+      - '.github/workflows/horizon-moments-lab.yml'
+      - 'scripts/prepare_horizon_moments.py'
+      - 'scripts/prepare_horizon_controls.py'
+      - 'scripts/prepare_horizon_tactics.py'
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+jobs:
+  native:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - name: Prepare isolated Android source
+        run: |
+          python3 scripts/prepare_android_native.py
+          python3 scripts/prepare_live_bridge.py
+          python3 scripts/prepare_pose_bridge.py
+          python3 scripts/prepare_embedded_kickoff.py
+          python3 scripts/prepare_embedded_recovery.py
+          python3 scripts/prepare_horizon_touch.py
+          python3 scripts/prepare_horizon_career_isolation.py
+          python3 scripts/prepare_horizon_evolution.py
+          python3 scripts/prepare_horizon_controls.py
+          python3 scripts/prepare_horizon_tactics.py
+          python3 scripts/prepare_horizon_moments.py
+          python3 - <<'PY'
+          from pathlib import Path
+          p=Path("src/onthepitch/match.cpp")
+          s=p.read_text()
+          def replace(a,b):
+              global s
+              assert s.count(a)==1,(a[:160],s.count(a))
+              s=s.replace(a,b,1)
+          replace("std::string bridgeLatest;", "std::string bridgeLatest;\nstd::string bridgePoseLatest;")
+          replace("""  const int n=static_cast<int>(bridgeLatest.size());
+            if (n==0) return 0;
+            if (!dst || capacity<n+1) return -(n+1);
+            std::memcpy(dst,bridgeLatest.data(),n);""", """  if (bridgeLatest.empty()) return 0;
+            std::string combined=bridgeLatest;
+            if (!bridgePoseLatest.empty() && combined.back()=='}') {
+              combined.pop_back();
+              combined += bridgePoseLatest;
+              combined += '}';
+            }
+            const int n=static_cast<int>(combined.size());
+            if (!dst || capacity<n+1) return -(n+1);
+            std::memcpy(dst,combined.data(),n);""")
+          replace('if (!pause && std::getenv("SOCCERHYPE_LIVE") && !std::getenv("FOOTBALL_EMBEDDED")) PublishBridgePose();', 'if (!pause && std::getenv("SOCCERHYPE_LIVE")) PublishBridgePose();')
+          start=s.index("void Match::PublishBridgePose() {")
+          end=s.index("void Match::PreparePutBuffers() {",start)
+          s=s[:start]+r'''// v1 read-only display skeleton stream. No AI or physics changes.
+          // The actual Put phase has evaluated generated clips, blending and offsets.
+          void Match::PublishBridgePose() {
+            if (!std::getenv("FOOTBALL_EMBEDDED")) return;
+            const auto stamp=fetchedbuf_actualTime_ms;
+            if (bridgePoseSent && stamp>=bridgePoseLast_ms && stamp-bridgePoseLast_ms<50) return;
+            static constexpr std::array<const char*,13> names={{
+              "body","middle","neck","left_shoulder","left_elbow","right_shoulder","right_elbow",
+              "left_thigh","left_knee","left_ankle","right_thigh","right_knee","right_ankle"}};
+            std::ostringstream o;
+            o.imbue(std::locale::classic());
+            o << ",\"pose_v\":1,\"pose_ms\":" << stamp << ",\"pose_rows\":[";
+            unsigned count=0;
+            for(int team=0;team<2;++team) {
+              std::vector<Player*> active;
+              GetActiveTeamPlayers(team,active);
+              for(Player* player:active) {
+                if (count>=22) return;
+                if (!player->GetHumanoidNode()) return;
+                const auto& nodes=player->GetNodeMap();
+                std::array<Vector3,13> positions;
+                std::array<Quaternion,13> rotations;
+                for(std::size_t i=0;i<names.size();++i) {
+                  auto it=nodes.find(names[i]);
+                  if(it==nodes.end() || !it->second) return;
+                  positions[i]=i==0?it->second->GetDerivedPosition():it->second->GetPosition();
+                  auto q=i==0?it->second->GetDerivedRotation():it->second->GetRotation();
+                  const auto norm=q.GetMagnitude();
+                  if(!std::isfinite(norm)||norm<0.5f||norm>1.5f) return;
+                  rotations[i]=q.GetNormalized();
+                  for(int k=0;k<3;++k)
+                    if(!std::isfinite(positions[i].coords[k])||std::abs(positions[i].coords[k])>1000.f) return;
+                }
+                if(count) o << ',';
+                o << '[' << team << ',' << player->GetID();
+                for(std::size_t i=0;i<names.size();++i) {
+                  for(int k=0;k<3;++k) o << ',' << std::lround(positions[i].coords[k]*1000.0f);
+                  for(int k=0;k<4;++k) o << ',' << std::lround(std::max(-1.0f,std::min(1.0f,static_cast<float>(rotations[i].elements[k])))*32767.0f);
+                }
+                o << ']';
+                ++count;
+              }
+            }
+            if(count!=22) return;
+            o << ']';
+            auto packet=o.str();
+            {
+              std::lock_guard<std::mutex> lock(bridgeMutex);
+              bridgePoseLatest=std::move(packet);
+            }
+            if (!bridgePoseSent) {
+              printf("[Horizon pose] direct-memory v1, 22 players, 13 bones\n");
+              fflush(stdout);
+            }
+            bridgePoseLast_ms=stamp;
+            bridgePoseSent=true;
+          }
+          
+          '''+s[end:]
+          # Optional cadence control. Original mode preserves the 50 ms gates and JSON.
+          replace("#include <random>", "#include <random>\n#include <atomic>\n#include <fstream>")
+          replace("std::string bridgePoseLatest;", """std::string bridgePoseLatest;
+          std::atomic<int> bridgeHz{0};
+          std::atomic<long long> bridgeFrameUs{0}, bridgePoseUs{0};
+          bool bridgeDue(unsigned long now,unsigned long last,int hz) {
+            if(now<last) return true;
+            if(!hz) return now-last>=50;
+            return (static_cast<unsigned long long>(now)*hz/1000)!=(static_cast<unsigned long long>(last)*hz/1000);
+          }
+          void bridgeReadMode() {
+            using Clock=std::chrono::steady_clock;
+            static Clock::time_point next{};
+            const auto now=Clock::now();
+            if(now<next) return;
+            next=now+std::chrono::milliseconds(250);
+            const char* dir=std::getenv("SOCCERHYPE_TRACE_DIR");
+            int hz=0;
+            if(dir) {
+              std::ifstream file(std::string(dir)+"/horizon_motion_hz.txt");
+              if(!(file>>hz)) hz=0;
+            }
+            if(hz!=30 && hz!=60 && hz!=100) hz=0;
+            bridgeHz.store(hz);
+          }
+          struct BridgeTiming {
+            std::atomic<long long>& output;
+            std::chrono::steady_clock::time_point start=std::chrono::steady_clock::now();
+            explicit BridgeTiming(std::atomic<long long>& o):output(o){}
+            ~BridgeTiming(){output.store(std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now()-start).count());}
+          };
+          std::string bridgeBase64(const std::vector<std::uint8_t>& bytes) {
+            static const char* alphabet="ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+            std::string out;
+            out.reserve((bytes.size()+2)/3*4);
+            for(std::size_t i=0;i<bytes.size();i+=3) {
+              unsigned n=static_cast<unsigned>(bytes[i])<<16;
+              if(i+1<bytes.size()) n|=static_cast<unsigned>(bytes[i+1])<<8;
+              if(i+2<bytes.size()) n|=bytes[i+2];
+              out+=alphabet[(n>>18)&63];out+=alphabet[(n>>12)&63];
+              out+=i+1<bytes.size()?alphabet[(n>>6)&63]:'=';
+              out+=i+2<bytes.size()?alphabet[n&63]:'=';
+            }
+            return out;
+          }""")
+          replace("  if (bridgeSequence && t<bridgeLast_ms+50) return;", """  bridgeReadMode();
+            if (bridgeSequence && !bridgeDue(t,bridgeLast_ms,bridgeHz.load())) return;
+            BridgeTiming frameTiming(bridgeFrameUs);""")
+          replace("  if (bridgePoseSent && stamp>=bridgePoseLast_ms && stamp-bridgePoseLast_ms<50) return;", """  const int hz=bridgeHz.load();
+            if (bridgePoseSent && !bridgeDue(stamp,bridgePoseLast_ms,hz)) return;
+            BridgeTiming poseTiming(bridgePoseUs);""")
+          replace('  o << ",\\"pose_v\\":1,\\"pose_ms\\":" << stamp << ",\\"pose_rows\\":[";', '''    std::vector<std::uint8_t> binary;
+              binary.reserve(22*193);
+              auto write=[&](std::int32_t v,int bytes) {
+                const auto u=static_cast<std::uint32_t>(v);
+                for(int k=0;k<bytes;++k) binary.push_back(static_cast<std::uint8_t>(u>>(8*k)));
+              };
+              if(hz) o << ",\\"pose_v\\":2,\\"pose_ms\\":" << stamp << ",\\"pose_b64\\":\\"";
+              else o << ",\\"pose_v\\":1,\\"pose_ms\\":" << stamp << ",\\"pose_rows\\":[";''')
+          replace('      if(count) o << \',\';\n      o << \'[\' << team << \',\' << player->GetID();', '''        if(hz) {
+                    write(team,1);write(player->GetID(),4);
+                    for(std::size_t i=0;i<names.size();++i) {
+                      for(int k=0;k<3;++k) {
+                        const auto mm=std::lround(positions[i].coords[k]*1000.0f);
+                        if(i && (mm<-32768 || mm>32767)) return;
+                        write(static_cast<std::int32_t>(mm),i?2:4);
+                      }
+                      for(int k=0;k<4;++k)
+                        write(static_cast<std::int32_t>(std::lround(std::max(-1.0f,std::min(1.0f,static_cast<float>(rotations[i].elements[k])))*32767.0f)),2);
+                    }
+                    ++count;continue;
+                  }
+                  if(count) o << ',';
+                  o << '[' << team << ',' << player->GetID();''')
+          replace("  if(count!=22) return;\n  o << ']';", """    if(count!=22) return;
+              if(hz) o << bridgeBase64(binary) << '"';
+              else o << ']';""")
+          replace("  const int n=static_cast<int>(combined.size());", '''  if (!combined.empty() && combined.back()=='}') {
+              combined.pop_back();
+              combined += ",\\"hz_mode\\":"+std::to_string(bridgeHz.load())+
+                ",\\"hz_frame_us\\":"+std::to_string(bridgeFrameUs.load())+
+                ",\\"hz_pose_us\\":"+std::to_string(bridgePoseUs.load())+"}";
+            }
+            const int n=static_cast<int>(combined.size());''')
+          p.write_text(s)
+          print("Opt-in variable cadence / compact pose v2; original mode and snapshot ABI retained.")
+          PY
+      - name: Configure Android toolchain
+        run: |
+          set -eu
+          sdk="$ANDROID_HOME"
+          ndk="$sdk/ndk/27.2.12479018"
+          if [ ! -f "$ndk/build/cmake/android.toolchain.cmake" ]; then
+            "$sdk/cmdline-tools/latest/bin/sdkmanager" "ndk;27.2.12479018"
+          fi
+          echo "ANDROID_NDK_HOME=$ndk" >> "$GITHUB_ENV"
+      - name: Cache compiled vcpkg packages
+        id: vcpkg-cache
+        uses: actions/cache/restore@v4
+        with:
+          path: ~/.cache/vcpkg/archives
+          key: vcpkg-android-arm64-api28-ndk27-${{ hashFiles('vcpkg.json', 'scripts/prepare_android_native.py') }}
+          restore-keys: |
+            vcpkg-android-arm64-api28-ndk27-
+      - name: Build dependencies and native game
+        run: |
+          set -eu
+          git clone --depth 1 https://github.com/microsoft/vcpkg.git "$RUNNER_TEMP/vcpkg"
+          "$RUNNER_TEMP/vcpkg/bootstrap-vcpkg.sh" -disableMetrics
+          # Match vcpkg dependencies to the engine minimum API, including libc iconv.
+          mkdir -p "$RUNNER_TEMP/android-triplets"
+          triplet="$RUNNER_TEMP/vcpkg/triplets/arm64-android.cmake"
+          if [ ! -f "$triplet" ]; then triplet="$RUNNER_TEMP/vcpkg/triplets/community/arm64-android.cmake"; fi
+          cp "$triplet" "$RUNNER_TEMP/android-triplets/arm64-android.cmake"
+          printf '\nset(VCPKG_CMAKE_SYSTEM_VERSION 28)\n' >> "$RUNNER_TEMP/android-triplets/arm64-android.cmake"
+          mkdir -p "$HOME/.cache/vcpkg/archives"
+          export VCPKG_DEFAULT_BINARY_CACHE="$HOME/.cache/vcpkg/archives"
+          # Test the native libc API before spending time building the game.
+          printf '#include <iconv.h>\nint main(void) { iconv_t c = iconv_open("UTF-8", "UTF-8"); return iconv_close(c); }\n' > "$RUNNER_TEMP/iconv-probe.c"
+          "$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android28-clang" "$RUNNER_TEMP/iconv-probe.c" -o "$RUNNER_TEMP/iconv-probe"
+          cmake -S . -B build-android -G Ninja \
+            -DCMAKE_TOOLCHAIN_FILE="$RUNNER_TEMP/vcpkg/scripts/buildsystems/vcpkg.cmake" \
+            -DVCPKG_TARGET_TRIPLET=arm64-android \
+            -DVCPKG_OVERLAY_TRIPLETS="$RUNNER_TEMP/android-triplets" \
+            -DVCPKG_CHAINLOAD_TOOLCHAIN_FILE="$ANDROID_NDK_HOME/build/cmake/android.toolchain.cmake" \
+            -DCMAKE_SYSTEM_NAME=Android \
+            -DANDROID_NDK="$ANDROID_NDK_HOME" \
+            -DANDROID_ABI=arm64-v8a -DANDROID_PLATFORM=android-28 \
+            -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=OFF
+          # CMake may store toolchain values in generated files rather than the cache.
+          # Log these for diagnosis; the produced ELF is checked strictly below.
+          grep -E 'CMAKE_(C|CXX)_COMPILER[^:]*:|ANDROID_ABI:|CMAKE_SYSTEM_NAME:' build-android/CMakeCache.txt || true
+          find build-android/CMakeFiles -maxdepth 2 -name 'CMake*Compiler.cmake' -exec grep -HE 'set\(CMAKE_(C|CXX)_COMPILER ' {} + || true
+          find build-android/CMakeFiles -maxdepth 2 -name CMakeSystem.cmake -exec grep -HE 'CMAKE_SYSTEM_NAME|CMAKE_SYSTEM_PROCESSOR' {} + || true
+          # Verify the actual configured compiler in CMake's generated metadata.
+          python3 - <<'PY'
+          import os, pathlib, re
+          root = pathlib.Path('build-android/CMakeFiles')
+          ndk = pathlib.Path(os.environ['ANDROID_NDK_HOME']).resolve()
+          for language in ('C', 'CXX'):
+              paths = list(root.glob(f'*/CMake{language}Compiler.cmake'))
+              if len(paths) != 1:
+                  raise SystemExit(f'Expected one {language} compiler metadata file, got {paths}')
+              match = re.search(r'set\(CMAKE_' + language + r'_COMPILER\s+"([^"]+)"\)', paths[0].read_text())
+              if not match or not pathlib.Path(match.group(1)).resolve().is_relative_to(ndk):
+                  raise SystemExit(f'{language} compiler is not from Android NDK: {match}')
+              print(f'{language} Android NDK compiler: {match.group(1)}')
+          PY
+          # Keep building independent targets to report all compile errors in one run.
+          set -o pipefail
+          cmake --build build-android --target gameplayfootball --parallel 2 -- -k 0 2>&1 | tee android-build.log
+      - name: Verify native library
+        run: |
+          test -f build-android/libmain.so
+          file build-android/libmain.so
+          "$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-readelf" -h build-android/libmain.so | tee android-architecture.txt
+          grep -q AArch64 android-architecture.txt
+          "$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-readelf" -d build-android/libmain.so | tee android-dependencies.txt
+          "$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-nm" -D --defined-only build-android/libmain.so > android-exported-symbols.txt
+          grep -E '[[:space:]]SDL_main$' android-exported-symbols.txt
+          grep -E '[[:space:]]soccerhype_snapshot$' android-exported-symbols.txt
+      - name: Strip native library after ABI verification
+        run: |
+          "$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-strip" --strip-unneeded build-android/libmain.so
+      - uses: actions/upload-artifact@v4
+        with:
+          name: kickoff-native-arm64
+          path: |
+            build-android/libmain.so
+            android-architecture.txt
+            android-dependencies.txt
+            android-exported-symbols.txt
+          if-no-files-found: error
+      - name: Upload build diagnostics even on failure
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: android-build-diagnostics
+          path: |
+            android-build.log
+            build-android/CMakeCache.txt
+            build-android/compile_commands.json
+            build-android/CMakeFiles/CMakeConfigureLog.yaml
+          if-no-files-found: warn
+      - name: Save vcpkg packages even on build failure
+        if: always() && steps.vcpkg-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: ~/.cache/vcpkg/archives
+          key: vcpkg-android-arm64-api28-ndk27-${{ hashFiles('vcpkg.json', 'scripts/prepare_android_native.py') }}
+
+  pose_patch:
+    needs: native
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: kickoff-native-arm64
+          path: new-core
+      - uses: actions/download-artifact@v4
+        with:
+          name: kickoff-native-binaries
+          path: tested-probe
+          github-token: ${{ github.token }}
+          run-id: 49088044978
+      - name: Build Controls and Tactics native upgrade for 1.0.99
+        run: |
+          python3 - <<'PY'
+          import json,hashlib
+          from pathlib import Path
+          from zipfile import ZipFile,ZIP_DEFLATED
+          def one(folder,name):
+              found=list(Path(folder).rglob(name))
+              assert len(found)==1,found
+              return found[0].read_bytes()
+          def rename(data,old,new):
+              old+=b'\0'
+              new+=b'\0'
+              assert data.count(old)==1 and len(new)<=len(old),(old,data.count(old))
+              return data.replace(old,new.ljust(len(old),b'\0'),1)
+          files={
+            'bin/libh100.so':rename(one('new-core','libmain.so'),b'libmain.so',b'libh100.so'),
+            'bin/libembedded_probe_h100.so':rename(one('tested-probe','libembedded_probe.so'),b'libfootball_core.so',b'libh100.so'),
+            'bin/probe.gdextension':b'[configuration]\nentry_symbol = "embedded_probe_init"\ncompatibility_minimum = "4.3"\nreloadable = false\n[libraries]\nandroid.arm64 = "res://bin/libembedded_probe_h100.so"\n[dependencies]\nandroid.arm64 = { "res://bin/libh100.so": "" }\n',
+            'README_1.0.100.txt':b'Horizon Controls and Tactics native engine. Requires matching 1.0.100 Godot client; restart Android Godot completely. Runtime not yet verified.\n'
+          }
+          for key in ('bin/libh100.so','bin/libembedded_probe_h100.so'):
+              Path(key).parent.mkdir(exist_ok=True)
+              Path(key).write_bytes(files[key])
+          manifest={'format':'horizon-source-patch-1','project':'horizon','base_version':'1.0.99','target_version':'1.0.100','files':{k:hashlib.sha256(v).hexdigest() for k,v in files.items()},'delete':[]}
+          name='Horizon-1.0.100-Controls-Tactics-Native-Patch.zip'
+          with ZipFile(name,'w',ZIP_DEFLATED,compresslevel=6) as z:
+              z.writestr('manifest.json',json.dumps(manifest,indent=2))
+              for k,v in files.items(): z.writestr('payload/'+k,v)
+          with ZipFile(name) as z:
+              assert z.testzip() is None
+              assert all(hashlib.sha256(z.read('payload/'+k)).hexdigest()==v for k,v in manifest['files'].items())
+          PY
+          readelf -h bin/libh100.so | grep AArch64
+          readelf -d bin/libh100.so | grep 'Library soname: \[libh100.so\]'
+          readelf -h bin/libembedded_probe_h100.so | grep AArch64
+          readelf -Ws bin/libh100.so | grep soccerhype_snapshot
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Horizon-1.0.100-Controls-Tactics-Native-Patch
+          path: Horizon-1.0.100-Controls-Tactics-Native-Patch.zip
+          if-no-files-found: error
