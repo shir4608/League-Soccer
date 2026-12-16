@@ -1602,3 +1602,119 @@ edit(m,r'    << ",\"fluid_flow_v\":1"',r'''    << ",\"fluid_collective_v\":1"
     << ",\"fluid_collective_changes\":" << GetTeam(0)->GetController()->GetHorizonCollectiveChanges()
     << ",\"fluid_flow_v\":1"''')
 print("Fluid III A: bounded support triangles, pass-and-move and contextual third-man roles, native tactics retained.")
+
+
+# Feel of Football I: clock selection, authoritative next switch, and
+# experimental no-disk local input transport. Legacy file transport remains.
+# The existing GDExtension ABI is retained; local datagrams are NOT a direct
+# in-process function call. Only the private startup token authorizes packets.
+edit(m,'#include <random>','#include <random>\n#include <fcntl.h>')
+edit(m,"  matchDurationFactor = MatchDurationFactorFromMinutes(matchDurationMinutes);",r'''  // Embedded duration is locked before kickoff; desktop settings unchanged.
+  if(std::getenv("FOOTBALL_EMBEDDED")) {
+    const char* root=std::getenv("SOCCERHYPE_TRACE_DIR");
+    if(root) {
+      std::ifstream duration(std::string(root)+"/horizon_match_minutes.txt");
+      int requested=0;
+      if(duration>>requested && (requested==4 || requested==6 || requested==8))
+        matchDurationMinutes=static_cast<float>(requested);
+    }
+  }
+  matchDurationFactor = MatchDurationFactorFromMinutes(matchDurationMinutes);
+  if(std::getenv("FOOTBALL_EMBEDDED") && matchDurationMinutes==4.f)
+    matchDurationFactor=4.f/90.f;''')
+# The live-bridge script adds <cstdlib>; <fstream> is otherwise included
+# later in this file, so it must also be visible at constructor definition.
+edit(m,'#include <fcntl.h>','#include <fcntl.h>\n#include <fstream>')
+edit(m,'  matchDifficulty = GetConfiguration()->GetReal("match_difficulty", _default_Difficulty);',
+r'''  if(std::getenv("FOOTBALL_EMBEDDED") &&
+     (matchDurationMinutes==4.f || matchDurationMinutes==6.f || matchDurationMinutes==8.f))
+    matchTimeScale=1.f;
+  matchDifficulty = GetConfiguration()->GetReal("match_difficulty", _default_Difficulty);''')
+edit(m,"          MatchDurationGameTimeFromRealMilliseconds(10.0, matchDurationMinutes, matchTimeScale);",
+r'''          (std::getenv("FOOTBALL_EMBEDDED") && matchDurationMinutes==4.f)
+             ? 10.0*90.0/4.0
+             : MatchDurationGameTimeFromRealMilliseconds(10.0, matchDurationMinutes, matchTimeScale);''')
+# One packet per native simulation tick preserves press/release ordering.
+# Accept direct packets first; periodically consult legacy file when absent.
+edit(m,"    if (root && now>=nextRead) {\n      nextRead=now+std::chrono::milliseconds(12);\n      std::ifstream in(std::string(root)+\"/horizon_touch.txt\");",r'''    std::string packet;
+    bool fromLocal=false;
+#if defined(__linux__)
+    if(root && !inputTried) {
+      inputTried=true;
+      std::ifstream cfg(std::string(root)+"/horizon_input_endpoint.txt");
+      int port=0;
+      if(cfg>>port>>inputToken && port>=49152 && port<=65535 && inputToken.size()==32) {
+        inputSocket=socket(AF_INET,SOCK_DGRAM,0);
+        if(inputSocket>=0) {
+          sockaddr_in addr{};
+          addr.sin_family=AF_INET;
+          addr.sin_addr.s_addr=htonl(INADDR_LOOPBACK);
+          addr.sin_port=htons(static_cast<unsigned short>(port));
+          if(bind(inputSocket,reinterpret_cast<sockaddr*>(&addr),sizeof(addr))!=0) {
+            close(inputSocket); inputSocket=-1;
+          }
+        }
+      }
+    }
+    if(inputSocket>=0) {
+      char buf[1024];
+      const auto size=recv(inputSocket,buf,sizeof(buf),MSG_DONTWAIT);
+      if(size>33 && size<static_cast<decltype(size)>(sizeof(buf))) {
+        const std::string candidate(buf,static_cast<std::size_t>(size));
+        if(candidate.compare(0,32,inputToken)==0 && candidate[32]==' ') {
+          packet=candidate.substr(33); fromLocal=true;
+        }
+      }
+    }
+#endif
+    if(packet.empty() && root && now>=nextRead) {
+      nextRead=now+std::chrono::milliseconds(12);
+      std::ifstream file(std::string(root)+"/horizon_touch.txt");
+      std::getline(file,packet);
+    }
+    if(!packet.empty()) {
+      std::istringstream in(packet);''')
+edit(m,"        lastSeq=seq; mode=newMode; lastRead=now;",r'''        lastSeq=seq; mode=newMode; lastRead=now;
+        inputRoute=fromLocal?1:0;
+        if(fromLocal) ++inputLocalAccepted;''')
+edit(m,"  long long lastSeq=-1;\n private:",r'''  long long lastSeq=-1;
+  int inputRoute=0;
+  unsigned long inputLocalAccepted=0;
+  ~HorizonTouchHID() override {
+#if defined(__linux__)
+    if(inputSocket>=0) close(inputSocket);
+#endif
+  }
+ private:
+  bool inputTried=false;
+  int inputSocket=-1;
+  std::string inputToken;''')
+# Native prediction follows exactly the frozen distance-cycle order. If
+# the cycle expired, compute its initial nearest active non-keeper target.
+edit(m,"    << \",\\\"team_switch_ack\\\":\" << hzSwitchSeen",r'''    << ",\"team_switch_ack\":" << hzSwitchSeen
+    << ",\"feel_v\":1"
+    << ",\"feel_input_route\":" << hzTouch.inputRoute
+    << ",\"feel_input_local_accepted\":" << hzTouch.inputLocalAccepted
+    << ",\"feel_match_minutes\":" << matchDurationMinutes
+    << ",\"feel_clock_ratio\":" << 90.f/matchDurationMinutes
+    << ",\"feel_next_switch\":" << ([&]() -> int {
+      if(hzAppliedMode!=2 || hzControlled<0 || hzHasBall || !IsInPlay() || IsInSetPiece()) return -1;
+      auto* team=GetTeam(0);
+      if(!hzSwitchOrder.empty() && GetActualTime_ms()<hzSwitchUntil) {
+        for(std::size_t j=0;j<hzSwitchOrder.size();++j) {
+          int id=hzSwitchOrder[(hzSwitchIndex+j)%hzSwitchOrder.size()];
+          auto* p=team->GetPlayer(id);
+          if(p && p->IsActive() && id!=hzControlled) return id;
+        }
+      }
+      std::vector<Player*> active; team->GetActivePlayers(active);
+      const auto ball=GetBall()->Predict(0).Get2D();
+      float best=1e9f; int id=-1;
+      for(auto* p:active) {
+        if(p->GetID()==hzControlled || p->GetFormationEntry().role==e_PlayerRole_GK) continue;
+        const float d=(p->GetPosition().Get2D()-ball).GetLength();
+        if(d<best || (d==best && p->GetID()<id)) {best=d; id=p->GetID();}
+      }
+      return id;
+    })()''')
+print("Feel I native: fixed simulation clock, switch preview and opt-in authenticated loopback transport.")
