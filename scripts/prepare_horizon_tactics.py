@@ -1602,3 +1602,21 @@ edit(m,r'    << ",\"fluid_flow_v\":1"',r'''    << ",\"fluid_collective_v\":1"
     << ",\"fluid_collective_changes\":" << GetTeam(0)->GetController()->GetHorizonCollectiveChanges()
     << ",\"fluid_flow_v\":1"''')
 print("Fluid III A: bounded support triangles, pass-and-move and contextual third-man roles, native tactics retained.")
+
+
+# Feel II first calibration: retain support geometry but do not reward a
+# pass merely because its receiver has a collective role.
+edit(el,"      if (progressiveCandidate || supportCandidate || recycle || hzLinkCandidate) {",
+     "      if (progressiveCandidate || supportCandidate || recycle || (hzLinkCandidate && mateSit.spaceRating>0.55f)) {")
+edit(el,"        if(hzLinkCandidate && mateRating.passRating>0.45f) {",
+     "        if(hzLinkCandidate && mateRating.passRating>0.70f) {")
+edit(el,"mateRating.supportRating+=0.10f*HorizonFluidSupport()/100.f*",
+     "mateRating.supportRating+=0.035f*HorizonFluidSupport()/100.f*")
+# Relax the rarely reached third-man opportunity gate, while retaining
+# native run exclusion, tactical restrictions and lane clearance checks.
+edit(tc,"horizonOpportunity>0.28f+0.24f*(1.f-HorizonFluidRuns()/100.f) &&\n      tempo>0.48f",
+     "horizonOpportunity>0.18f+0.18f*(1.f-HorizonFluidRuns()/100.f) &&\n      tempo>0.38f")
+# A forward runner may leave the base region a little farther than a
+# support player; the existing offside bounds remain authoritative.
+edit(tc,"if(baseDist>17.f) continue;","if(baseDist>(slot==2?21.f:17.f)) continue;")
+print("Feel II A: safer collective pass preference and bounded third-man calibration.")
