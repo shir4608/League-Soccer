@@ -128,7 +128,8 @@ def prepare():
       << ",\"coach_press\":" << (GetTeam(t)->GetController()->GetEndApplyTeamPressure_ms()>GetActualTime_ms() && GetTeam(t)->GetController()->GetTeamPressurePlayer()?GetTeam(t)->GetController()->GetTeamPressurePlayer()->GetID():-1)
       << ",\"possession_ms\":" << d->GetPossessionTime_ms(t)''')
     prepare_intelligence()
-    print("Prepared Research Runner 4.0: Football Intelligence paired baseline and candidate")
+    prepare_execution_audit()
+    print("Prepared Research Runner 5.0: read-only action execution trace")
 
 
 def prepare_intelligence():
@@ -285,6 +286,104 @@ inline float lane(float ax,float ay,float bx,float by,float ox,float oy) {
     o << ']';
   }
   o << "],\"research_stats\":[";''')
+
+
+def prepare_execution_audit():
+    # Observational only. Each offensive queue candidate gets its own ID,
+    # retained in originatingCommand through selection and actual contact.
+    h="src/onthepitch/player/humanoid/humanoid.cpp"
+    edit("src/gamedefines.hpp","  bool hzResearchClearance=false;","  bool hzResearchClearance=false;\n  unsigned long long hzExecID=0;")
+    edit(h,'#include <cstdlib>','#include <cstdlib>\n#include <atomic>')
+    edit(h,"const bool spatialDebugPilons = false;",r'''namespace {
+std::atomic<unsigned long long> hzExecNext{0};
+int hzExecKind(const PlayerCommand& c) {
+  if(c.desiredFunctionType==e_FunctionType_Shot) return c.hzResearchClearance?5:4;
+  if(c.desiredFunctionType==e_FunctionType_ShortPass) return 1;
+  if(c.desiredFunctionType==e_FunctionType_LongPass) return 2;
+  if(c.desiredFunctionType==e_FunctionType_HighPass) return 3;
+  return 0;
+}
+void hzExecLog(const char* stage,unsigned long tm,int team,int player,
+               const PlayerCommand& c,int code=0,float a=0,float b=0,float d=0) {
+  if(!c.hzExecID) return;
+  const char* dir=std::getenv("HZ_RESEARCH_DIR");
+  if(!dir) return;
+  static thread_local std::ofstream out(std::string(dir)+"/execution.tsv",std::ios::app);
+  out << stage << '\t' << tm << '\t' << team << '\t' << player << '\t'
+      << c.hzExecID << '\t' << hzExecKind(c) << '\t' << code << '\t'
+      << a << '\t' << b << '\t' << d << std::endl;
+}
+}
+const bool spatialDebugPilons = false;''')
+    edit(h,"    // iterate through the command queue and pick the first that is applicable",r'''    // Capture every proposed action, including those never tried because a
+    // higher priority command succeeded. Do not change queue order.
+    if(std::getenv("HZ_RESEARCH_DIR")) {
+      for(unsigned int i=0;i<commandQueue.size();++i) {
+        auto& c=commandQueue[i];
+        if(!hzExecKind(c)) continue;
+        c.hzExecID=++hzExecNext;
+        const float gap=(match->GetBall()->Predict(0).Get2D()-spatialState.position).GetLength();
+        const float goal=(Vector3(-team->GetSide()*pitchHalfW,0,0)-spatialState.position).GetLength();
+        hzExecLog("queue",match->GetActualTime_ms(),team->GetID(),CastPlayer()->GetID(),c,
+          i,gap,goal,match->IsInSetPiece()?1.f:0.f);
+      }
+    }
+    // iterate through the command queue and pick the first that is applicable''')
+    edit(h,"      found = SelectAnim(command, interruptAnim, preferPassAndShot);",r'''      hzExecLog("attempt",match->GetActualTime_ms(),team->GetID(),CastPlayer()->GetID(),command,
+        static_cast<int>(interruptAnim));
+      found = SelectAnim(command, interruptAnim, preferPassAndShot);
+      if(found)
+        hzExecLog("selected",match->GetActualTime_ms(),team->GetID(),CastPlayer()->GetID(),command,
+          currentAnim->touchFrame,static_cast<float>(currentAnim->id));''')
+    p=ROOT/h
+    z=p.read_text()
+    start=z.index("bool Humanoid::SelectAnim(")
+    end=z.index("\n}",start)+2
+    chunk=z[start:end]
+    # Map existing early return locations to stable, explicit reason codes.
+    # No rejection is overridden. Count final geometry/selection failure
+    # separately from the initial crude animation library query.
+    anchors=[
+      ("  assert(command.desiredDirection.coords[2] == 0.0f);",r'''  auto hzReject=[&](int reason) {
+    hzExecLog("rejected",match->GetActualTime_ms(),team->GetID(),CastPlayer()->GetID(),command,reason);
+    return false;
+  };
+  assert(command.desiredDirection.coords[2] == 0.0f);'''),
+      ("        ballDistanceOptimizeThreshold) {\n      return false;","        ballDistanceOptimizeThreshold) {\n      return hzReject(1);"),
+      ("                .GetLength()) {  // ball moving away from player\n      return false;","                .GetLength()) {  // ball moving away from player\n      return hzReject(2);"),
+      ("            .GetLength() > 2.0f)\n      return false;","            .GetLength() > 2.0f)\n      return hzReject(3);"),
+      ("                .GetLength() < 1.5f) {\n      return false;","                .GetLength() < 1.5f) {\n      return hzReject(4);"),
+      ("    } else\n      return false;\n  }\n\n  // printf(\"dataset size after crude selection", "    } else\n      return hzReject(5);\n  }\n\n  // printf(\"dataset size after crude selection"),
+      ("    *previousAnim = *currentAnim;",r'''    if(currentAnim->originatingCommand.hzExecID && currentAnim->touchFrame>=currentAnim->frameNum)
+      hzExecLog("replaced",match->GetActualTime_ms(),team->GetID(),CastPlayer()->GetID(),
+        currentAnim->originatingCommand,static_cast<int>(localInterruptAnim),
+        currentAnim->frameNum,currentAnim->touchFrame);
+    *previousAnim = *currentAnim;'''),
+      ("  return false;\n}","  return hzReject(6);\n}")
+    ]
+    for a,b in anchors:
+        assert chunk.count(a)==1,(a,chunk.count(a))
+        chunk=chunk.replace(a,b,1)
+    # Remaining rejection branches are mostly movement/ball-control guards.
+    # Tag them too, so every attempted attack has a terminal selection result.
+    import re
+    a=chunk.index("  assert(command.desiredDirection.coords[2] == 0.0f);")
+    chunk=chunk[:a]+re.sub(r"\breturn false;", "return hzReject(7);",chunk[a:])
+    p.write_text(z[:start]+chunk+z[end:])
+    edit(h,"    if (fullBallDistance < touchableDistance &&\n        fabs(desiredBallHeight - match->GetBall()->Predict(0).coords[2]) < 1.0f) {",r'''    if(currentAnim->originatingCommand.hzExecID &&
+       !(fullBallDistance<touchableDistance &&
+         fabs(desiredBallHeight-match->GetBall()->Predict(0).coords[2])<1.0f))
+      hzExecLog("missed",match->GetActualTime_ms(),team->GetID(),CastPlayer()->GetID(),
+        currentAnim->originatingCommand,0,fullBallDistance,touchableDistance,
+        fabs(desiredBallHeight-match->GetBall()->Predict(0).coords[2]));
+    if (fullBallDistance < touchableDistance &&
+        fabs(desiredBallHeight - match->GetBall()->Predict(0).coords[2]) < 1.0f) {''')
+    for a in ("        match->GetMatchData()->AddPassAttempt(team->GetID());",
+              "        match->GetMatchData()->AddShot(team->GetID());"):
+        edit(h,a,a+r'''
+        hzExecLog("contact",match->GetActualTime_ms(),team->GetID(),CastPlayer()->GetID(),
+          currentAnim->originatingCommand,0,touchVec.GetLength(),fullBallDistance,touchableDistance);''')
+    print("Execution audit prepared: queue, attempt, rejection, selection, replacement, miss and contact.")
 
 def prepare_movement():
     # Independent candidate switch. No Android or production branch changes.
@@ -624,7 +723,10 @@ def analyse(directory,pair,evolution,seed,revision_b,iq):
             "definitions":{"speed_bins_mps":[0.3,2,6],"defensive_depth":"four deepest after excluding deepest player; role proxy, not exact defensive line","duration":"15 minute active simulation scaled to 90 minute match clock","possession":"single HasUniquePossession player; excludes contested and free ball frames","pressing":"defending players near or moving toward ball, not intent","passing_lanes":"geometric proxy, opponents within 1.5m of line; not actual interception prediction","shots_on_target":"legacy linear projection; contact and goal events audited separately","seeds":"paired initial seeds, scheduling may diverge"}}
     result["ok"]=bool(final and final["match_ms"]>=5400000 and live>=100 and valid>=rows*0.98 and len(intents)==2 and sum(map(sum,intents))>0 and all(t for t in traces))
     result["attack_audit"]=attack_audit(directory)
-    result["runner_version"]="4.0"
+    result["runner_version"]="5.0"
+    result["execution_audit"]=execution_audit(directory)
+    ex=result["execution_audit"]
+    result["ok"]=result["ok"] and ex["total"]["queued"]>0 and ex["total"]["contact"]>0 and ex["malformed"]==0 and ex["orphan"]==0
     result["football_iq"]=iq
     result["iq_counts"]=[dict(zip(("opportunity_candidate","progressive_pass_queued","support_improved","quality_shot_prioritized"),v)) for v in (last or {}).get("iq_counts",[])]
     result["ok"]=result["ok"] and len(result["iq_counts"])==2
@@ -636,6 +738,93 @@ def analyse(directory,pair,evolution,seed,revision_b,iq):
         path.unlink()
     return result
 
+
+
+def execution_audit(directory):
+    from collections import Counter, defaultdict
+    p=directory/"execution.tsv"
+    rows={}
+    malformed=0
+    orphan=0
+    # One command ID is a candidate, not a unique football opportunity.
+    # Group contiguous same-player, same-action proposals into episodes for
+    # a separate, explicitly approximate opportunity count.
+    for line in p.open() if p.exists() else ():
+        try:
+            stage,tm,team,player,uid,kind,code,a,b,d=line.rstrip("\n").split("\t")
+            tm,team,player,uid,kind,code=map(int,(tm,team,player,uid,kind,code))
+            a,b,d=map(float,(a,b,d))
+            if team not in (0,1) or kind not in range(1,6):continue
+            if stage=="queue":
+                rows[uid]={"t":tm,"team":team,"p":player,"kind":kind,"index":code,"gap":a,"goal":b,"setpiece":bool(d),"events":{}}
+            elif uid in rows:
+                rows[uid]["events"][stage]=(tm,code,a,b,d)
+            else:orphan+=1
+        except (ValueError,IndexError):malformed+=1
+    reasons={1:"ball_too_far",2:"ball_moving_away",3:"stale_ball_prediction",
+             4:"similar_requeue",5:"no_crude_animation",6:"no_feasible_final_animation_or_requeue",7:"other_selection_guard"}
+    def distribution(v):
+        if not v:return {"n":0,"median":None,"p90":None,"mean":None}
+        v=sorted(v)
+        return {"n":len(v),"median":round(statistics.median(v),2),"p90":round(v[math.ceil(len(v)*.9)-1],2),"mean":round(statistics.mean(v),2)}
+    def summarize(group):
+        c=Counter();rej=Counter();qwait=[];swait=[];ewait=[];miss=[];chosenFrames=[]
+        buckets=defaultdict(list)
+        for r in group:
+            e=r["events"];c["queued"]+=1
+            for k in ("attempt","selected","rejected","contact","missed","replaced"):
+                c[k]+=int(k in e)
+            if "attempt" not in e:c["not_attempted"]+=1
+            if "attempt" in e and "selected" not in e and "rejected" not in e:c["attempt_unresolved"]+=1
+            if "selected" in e and not any(k in e for k in ("contact","missed","replaced")):c["selected_unresolved"]+=1
+            if "rejected" in e:rej[reasons.get(e["rejected"][1],"unknown")]+=1
+            if "selected" in e:
+                qwait.append(e["selected"][0]-r["t"])
+                chosenFrames.append(e["selected"][1]*10)
+            if "selected" in e and "contact" in e:swait.append(e["contact"][0]-e["selected"][0])
+            if "missed" in e:miss.append(e["missed"][2])
+            buckets[(r["team"],r["p"],r["kind"])].append(r)
+        for rr in buckets.values():
+            prev=None; episode=[]
+            def finish():
+                if not episode:return
+                c["episodes"]+=1
+                events=set().union(*(r["events"].keys() for r in episode))
+                for stage in ("attempt","selected","contact","missed","replaced"):
+                    c["episodes_"+stage]+=int(stage in events)
+                if "contact" in events:
+                    contacts=[r["events"]["contact"][0] for r in episode if "contact" in r["events"]]
+                    ewait.append(min(contacts)-episode[0]["t"])
+            for r in sorted(rr,key=lambda x:x["t"]):
+                if prev is not None and (r["t"]-prev["t"]>250 or r["setpiece"]!=prev["setpiece"]):
+                    finish();episode=[]
+                episode.append(r);prev=r
+                if "selected" in r["events"]:
+                    finish();episode=[];prev=None
+            finish()
+        keys=("queued","attempt","not_attempted","selected","rejected","contact","missed","replaced","attempt_unresolved","selected_unresolved","episodes","episodes_attempt","episodes_selected","episodes_contact","episodes_missed","episodes_replaced")
+        return {**{k:c[k] for k in keys},"reasons":dict(rej),
+                "selection_same_queue_ms":distribution(qwait),"selected_to_contact_ms":distribution(swait),
+                "episode_first_queue_to_contact_ms":distribution(ewait),
+                "planned_touch_frame_ms":distribution(chosenFrames),"miss_distance_m":distribution(miss)}
+    labels={1:"short_pass",2:"through_pass",3:"high_pass",4:"attack_shot",5:"panic_clearance_shot"}
+    groups={}
+    for kind,label in labels.items():
+        groups[label]=summarize([r for r in rows.values() if r["kind"]==kind and not r["setpiece"]])
+    groups["set_pieces"]=summarize([r for r in rows.values() if r["setpiece"]])
+    allrows=list(rows.values())
+    # Goal distance is a positional proxy, not xG. Compare opportunities
+    # inside 19m with other proposed shots, not an asserted quality label.
+    groups["close_attack_shot"]=summarize([r for r in allrows if r["kind"]==4 and not r["setpiece"] and r["goal"]<19])
+    total=summarize(allrows)
+    return {"groups":groups,"total":total,"malformed":malformed,"orphan":orphan,
+            "definitions":{"queued":"one candidate per controller queue, including skipped alternatives",
+            "episode":"same player and action, <=250 simulated ms between proposals; split after selection; heuristic only",
+            "not_attempted":"earlier command selected before this candidate was reached",
+            "selected_unresolved":"no observed contact, miss or replacement; resets or end of match can censor",
+            "timing":"actual simulation milliseconds; queue is sampled when controller is asked, not earliest internal intent",
+            "close_attack_shot":"goal distance <19m at queue creation, not xG",
+            "reasons":"existing return branches; final feasibility failure may combine multiple filters"}}
 
 def attack_audit(directory):
     from collections import Counter
