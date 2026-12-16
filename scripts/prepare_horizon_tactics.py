@@ -523,3 +523,25 @@ r'''    << ",\"action_prepared\":" << (hzPrepared?"true":"false")
     << ",\"tap_hold_v\":1"
     << ",\"action_hold\":" << (hzHold?"true":"false")''')
 print("Tap/Hold and intentional reception candidate prepared.")
+
+# Living Match: independent optional official records. Preserve 22-player schema
+# and pose packet ABI; these three actors never enter the controllable roster.
+edit(m,'  o << "]}";',r'''  o << "],\"officials\":[";
+  std::vector<PlayerBase*> matchOfficials;
+  GetOfficialPlayers(matchOfficials);
+  for (size_t i=0;i<matchOfficials.size();++i) {
+    auto* p=matchOfficials[i];
+    if(i) o << ',';
+    o << "{\"id\":" << i << ",\"pos\":";
+    vec(p->GetPosition());
+    o << ",\"vel\":"; vec(p->GetMovement());
+    o << ",\"facing\":"; vec(p->GetBodyDirectionVec());
+    o << ",\"action\":" << static_cast<int>(p->GetCurrentFunctionType())
+      << ",\"anim_frame\":" << p->GetFrameNum() << '}';
+  }
+  auto* md=GetMatchData();
+  o << "],\"living_match_v\":1,\"foul_type\":" << GetReferee()->GetCurrentFoulType()
+    << ",\"pass_count\":" << md->GetPassAttempts(0)+md->GetPassAttempts(1)
+    << ",\"shot_count\":" << md->GetShots(0)+md->GetShots(1)
+    << '}';''')
+print("Living Match: official positions and authoritative contact counters prepared.")
