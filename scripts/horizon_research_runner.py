@@ -419,7 +419,10 @@ void hzAnimFinish(bool selected) {
       hzAnim.id=command.hzExecID;
       found = SelectAnim(command, interruptAnim, preferPassAndShot);
       hzAnimFinish(found);''')
-    edit(h,"  anims->CrudeSelection(dataSet, query);","  anims->CrudeSelection(dataSet, query);\n  if(hzAnim.id) hzAnim.initial=dataSet.size();")
+    # The same CrudeSelection call also occurs in ResetPosition; use the
+    # following SelectAnim-only comment as part of the exact anchor.
+    edit(h,'  anims->CrudeSelection(dataSet, query);\n  // if (command.desiredFunctionType == e_FunctionType_Special)',
+           '  anims->CrudeSelection(dataSet, query);\n  if(hzAnim.id) hzAnim.initial=dataSet.size();\n  // if (command.desiredFunctionType == e_FunctionType_Special)')
     edit(h,"  int selectedAnimID = -1;","  if(hzAnim.id) hzAnim.filtered=dataSet.size();\n  int selectedAnimID = -1;")
     edit(h,"  if (adaptedActualBallPos2D.GetDistance(behindCenter) > allowedRadius) {",r'''  if(hzAnim.id) {
     hzAnim.radiusRatio=adaptedActualBallPos2D.GetDistance(behindCenter)/std::max(allowedRadius,0.00001f);
