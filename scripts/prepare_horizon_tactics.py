@@ -1857,3 +1857,218 @@ edit(m,r'    << ",\"feel_v\":1"',r'''    << ",\"feel_v\":1"
     << ",\"feel_gameplay_v\":1"
     << ",\"feel_gameplay_active\":" << (HorizonFeelGameplayEnabled()?"true":"false")''')
 print("Feel II Gameplay: safe contact dribbling, directional speed tradeoff, tackle recovery, shoulder duels, collective calibration and quality shot priority.")
+
+
+# Attacking Intelligence & Match Balance — candidate A.
+# Production defaults on with Feel II, disabled by optional final wire field.
+# Both teams use the same policy; do not alter human actions or contact rules.
+edit(m,"  int feelGameplay=1;","  int feelGameplay=1, attackBalance=1;")
+edit(m,"                        if(in>>gameplay) feelGameplay=gameplay==1;",r'''                        if(in>>gameplay) {
+                          feelGameplay=gameplay==1;
+                          int attack;
+                          if(in>>attack) attackBalance=attack==1;
+                        }''')
+edit(rh,"bool HorizonFeelGameplayEnabled();","bool HorizonFeelGameplayEnabled();\nbool HorizonAttackBalanceEnabled();")
+edit(m,"bool HorizonFeelGameplayEnabled() {return HorizonFluidEnabled() && hzTouch.feelGameplay;}",r'''bool HorizonFeelGameplayEnabled() {return HorizonFluidEnabled() && hzTouch.feelGameplay;}
+bool HorizonAttackBalanceEnabled() {return HorizonFeelGameplayEnabled() && hzTouch.attackBalance;}''')
+# Small shared instrumentation: count requests, selection, and quality gates.
+Path("src/onthepitch/horizon_attack.hpp").write_text(r'''#pragma once
+#include <atomic>
+#include "horizon_rhythm.hpp"
+namespace HorizonAttack {
+enum Metric { Decisions, CarryChosen, PassChosen, ShotZone, ShotRequested,
+              ShotAttempted, ShotSelected, RunOrders, Count };
+inline std::atomic<unsigned long> counts[2][Count]{};
+inline void note(int team,Metric metric) {
+  if(team>=0 && team<2) counts[team][metric].fetch_add(1,std::memory_order_relaxed);
+}
+}
+''')
+edit(el,'#include "../../horizon_movement.hpp"','#include "../../horizon_movement.hpp"\n#include "../../horizon_attack.hpp"')
+edit(m,'#include "horizon_movement.hpp"','#include "horizon_movement.hpp"\n#include "horizon_attack.hpp"')
+edit(tc,'#include "horizon_tactics.hpp"','#include "horizon_tactics.hpp"\n#include "horizon_attack.hpp"')
+edit(u,'#include "../../horizon_rhythm.hpp"','#include "../../horizon_rhythm.hpp"\n#include "../../horizon_attack.hpp"')
+# Compare a short progressive carry corridor to the best pass. The corridor
+# is evaluated using the existing delayed mental image, not future knowledge.
+edit(el,"  // DECIDE WHAT TO DO",r'''  const bool hzAttack=HorizonAttackBalanceEnabled() && match->IsInPlay() &&
+    !match->IsInSetPiece() && CastPlayer()->GetFormationEntry().role!=e_PlayerRole_GK &&
+    !CastPlayer()->GetExternalController() && CastPlayer()->HasUniquePossession();
+  const float hzSign=-team->GetSide();
+  const Vector3 hzOrigin=player->GetPosition().Get2D();
+  const float hzGoalDistance=(Vector3(hzSign*pitchHalfW,0,0)-hzOrigin).GetLength();
+  Vector3 hzCarryDirection(0);
+  float hzCarryScore=0.f;
+  if(hzAttack) {
+    HorizonAttack::note(team->GetID(),HorizonAttack::Decisions);
+    // Finite set of forward and diagonal routes; avoid touchline and endline.
+    for(float angle : {0.f,-0.38f,0.38f,-0.76f,0.76f}) {
+      const Vector3 dir=Vector3(hzSign,0,0).GetRotated2D(angle);
+      const float length=std::min(5.5f,std::max(0.f,pitchHalfW-2.f-hzSign*hzOrigin.coords[0]));
+      if(length<2.5f) continue;
+      const Vector3 target=hzOrigin+dir*length;
+      if(std::abs(target.coords[1])>pitchHalfH-2.f) continue;
+      float clear=8.f;
+      for(const auto& opp:opponentPlayerImages) {
+        const Vector3 p=opp.position.Get2D()+opp.movement.Get2D()*0.25f;
+        const float along=(p-hzOrigin).GetDotProduct(dir);
+        if(along<-0.75f || along>length+1.5f) continue;
+        const float t=std::clamp(along,0.f,length);
+        clear=std::min(clear,(p-hzOrigin-dir*t).GetLength());
+      }
+      const float alignment=std::clamp(player->GetDirectionVec().GetDotProduct(dir),-1.f,1.f);
+      const float score=0.72f*std::clamp((clear-1.4f)/2.6f,0.f,1.f)
+                        +0.18f*dir.coords[0]*hzSign+0.10f*(alignment*0.5f+0.5f);
+      if(clear>2.25f && score>hzCarryScore) {hzCarryScore=score;hzCarryDirection=dir;}
+    }
+  }
+
+  // DECIDE WHAT TO DO''')
+# Forbid speculative offside recipients in open play, except when behind
+# ball or in own half. Referee remains authoritative at the actual contact.
+edit(el,"      const TacticalPlayerSituation& mateSit = mates.at(i)->GetTacticalSituation();",r'''      if(hzAttack) {
+        const float mateX=mates.at(i)->GetPosition().coords[0]*hzSign;
+        if(mateX>0.f && mateX>match->GetBall()->Predict(0).coords[0]*hzSign+0.25f) {
+          float first=-pitchHalfW,second=-pitchHalfW;
+          for(const auto& opp:opponentPlayerImages) {
+            const float x=opp.position.coords[0]*hzSign;
+            if(x>first) {second=first;first=x;}
+            else if(x>second) second=x;
+          }
+          if(opponentPlayerImages.size()>=2 && mateX>second+0.45f) continue;
+        }
+      }
+      const TacticalPlayerSituation& mateSit = mates.at(i)->GetTacticalSituation();''')
+# The safe pass choice should consider the gain in metres and receiving
+# space, rather than reward repeated lateral passes merely for possession.
+edit(el,"        totalRating /= totalWeight2;",r'''        totalRating /= totalWeight2;
+        if(hzAttack) {
+          const float forwardGain=std::clamp(advance/22.f,-0.5f,1.f);
+          totalRating+=0.11f*forwardGain*mateRating.passRating;
+          if(advance<2.f && hzCarryScore>0.66f && pressure<0.35f)
+            totalRating-=0.10f;
+          if(mateRating.passRating<0.32f && pressure<0.55f) totalRating-=0.14f;
+        }''')
+edit(el,"  const auto hzAttackStart=commandQueue.size();",r'''  // Retain a clearly superior forward release and all emergency clearances.
+  const bool hzCarry=hzAttack && hzCarryScore>0.72f &&
+      CastPlayer()->GetClosestOpponentDistance()>2.3f &&
+      CastPlayer()->GetPossessionDuration_ms()<2800 && hzGoalDistance>10.f &&
+      (bestMateRating.player==nullptr ||
+       (bestMateRating.player->GetPosition()-hzOrigin).coords[0]*hzSign<7.f ||
+       bestMateRating.passRating<0.58f);
+  const auto hzAttackStart=commandQueue.size();
+  if(hzAttack) {
+    if(hzCarry) HorizonAttack::note(team->GetID(),HorizonAttack::CarryChosen);
+    else if(bestMateRating.player) HorizonAttack::note(team->GetID(),HorizonAttack::PassChosen);
+  }''')
+edit(el,"  if (bestMateRating.player != 0) {\n    _AddPass(commandQueue, bestMateRating.player, bestMateRating.passType);\n  }",
+     "  if (bestMateRating.player != 0 && !hzCarry) {\n    _AddPass(commandQueue, bestMateRating.player, bestMateRating.passType);\n  }")
+# Existing shot odds include the keeper and sum danger across all opponents.
+# Separate outfield shot-lane blockage from keeper positioning, while still
+# considering the keeper for the choice. Actual keeper/save physics untouched.
+edit(el,"  if (idealShotPosFactor > 0.1f) {",r'''  const bool hzShotZone=hzAttack && hzGoalDistance<25.f &&
+      hzSign*hzOrigin.coords[0]>pitchHalfW-25.f && std::abs(hzOrigin.coords[1])<18.f;
+  if(hzShotZone) HorizonAttack::note(team->GetID(),HorizonAttack::ShotZone);
+  if (idealShotPosFactor > 0.1f || hzShotZone) {''')
+edit(el,"    odds = std::pow(odds, 0.5f);",r'''    odds = std::pow(odds, 0.5f);
+    float hzShotQuality=0.f;
+    if(hzShotZone) {
+      // Compare three legal goal-mouth targets. Outfield block clearance,
+      // shooting distance, body alignment, pressure and keeper coverage.
+      for(float targetY : {-2.75f,0.f,2.75f}) {
+        const Vector3 target(hzSign*pitchHalfW,targetY,0);
+        const Vector3 delta=target-hzOrigin;
+        const float length=delta.GetLength();
+        if(length<0.5f) continue;
+        const Vector3 dir=delta/length;
+        float clear=4.f,keeperGap=2.f;
+        for(const auto& opp:opponentPlayerImages) {
+          const Vector3 pos=opp.position.Get2D()+opp.movement.Get2D()*0.12f;
+          const float along=(pos-hzOrigin).GetDotProduct(dir);
+          if(along<0.f || along>length+0.3f) continue;
+          const float lateral=(pos-hzOrigin-dir*along).GetLength();
+          if(opp.formationEntry.role==e_PlayerRole_GK) keeperGap=std::min(keeperGap,lateral);
+          else clear=std::min(clear,lateral-0.025f*along);
+        }
+        const float facing=std::clamp(player->GetDirectionVec().GetDotProduct(dir),-1.f,1.f);
+        const float pressureGap=CastPlayer()->GetClosestOpponentDistance();
+        const float quality=0.44f*std::clamp((clear-0.4f)/1.8f,0.f,1.f)
+          +0.20f*std::clamp((25.f-length)/18.f,0.f,1.f)
+          +0.12f*(facing*0.5f+0.5f)
+          +0.14f*std::clamp((pressureGap-0.6f)/2.5f,0.f,1.f)
+          +0.10f*std::clamp(keeperGap/2.f,0.f,1.f);
+        if(clear>0.55f && facing>-0.45f && quality>hzShotQuality) {
+          hzShotQuality=quality;
+          y=targetY;
+        }
+      }
+    }''')
+edit(el,"    if (hzGoodShot || odds + random(0.0f, 0.28f) > shotThreshold) {",r'''    const bool hzQualityFinish=hzShotZone && hzShotQuality>0.55f &&
+      (hzGoalDistance<17.f || hzShotQuality>0.68f) &&
+      (bestMateRating.player==nullptr || hzShotQuality+0.20f>bestMateRating.passRating ||
+       hzGoalDistance<11.f);
+    if (hzQualityFinish || hzGoodShot || odds + random(0.0f, 0.28f) > shotThreshold) {
+      if(HorizonAttackBalanceEnabled()) HorizonAttack::note(team->GetID(),HorizonAttack::ShotRequested);''')
+edit(el,"      if(hzGoodShot) commandQueue.insert(commandQueue.begin()+hzAttackStart,command);",
+     "      if(hzQualityFinish || hzGoodShot) commandQueue.insert(commandQueue.begin()+hzAttackStart,command);")
+edit(el,"  AI_GetBestDribbleMovement(match, player->GetID(), _mentalImage, rawInputDirection,\n                            rawInputVelocityFloat, team->GetTeamData()->GetTactics());",r'''  AI_GetBestDribbleMovement(match, player->GetID(), _mentalImage, rawInputDirection,
+                            rawInputVelocityFloat, team->GetTeamData()->GetTactics());
+  if(hzCarry) {
+    rawInputDirection=hzCarryDirection;
+    rawInputVelocityFloat=hzCarryScore>0.87f?sprintVelocity:dribbleVelocity;
+  }''')
+# Native runs: relax the density-only trigger only when the carrier has
+# stable possession and a meaningful forward lane. Do not start a second
+# simultaneous run. Preserve offside clamp and role selection.
+edit(tc,"          if (runConditionsRating >= rhythmRunThreshold &&",r'''          if(HorizonAttackBalanceEnabled() && match->IsInPlay() && !match->IsInSetPiece() &&
+             possPlayer->HasUniquePossession() && runner!=possPlayer &&
+             !runner->GetExternalController() && distance<30.f &&
+             horizonOpportunity>0.20f && !runner->HasPossession()) {
+            const float lead=(runner->GetPosition()-possPlayer->GetPosition()).coords[0]*-team->GetSide();
+            if(lead>-4.f && lead<22.f && oppDensityRating>0.12f)
+              rhythmRunThreshold*=0.72f;
+          }
+          if (runConditionsRating >= rhythmRunThreshold &&''')
+edit(tc,"            ApplyAttackingRun(runner);",r'''            ApplyAttackingRun(runner);
+            if(HorizonAttackBalanceEnabled()) HorizonAttack::note(team->GetID(),HorizonAttack::RunOrders);''')
+# Preserve run intent through the ordinary motion policy, which could
+# otherwise downscale a collective third-man run as a calm reposition.
+edit(el,"  const bool assignedRun=tc->GetAttackingRunPlayer()==player && tc->GetEndApplyAttackingRun_ms()>now;",r'''  const bool assignedRun=(tc->GetAttackingRunPlayer()==player && tc->GetEndApplyAttackingRun_ms()>now) ||
+      (HorizonAttackBalanceEnabled() && tc->GetHorizonCollectiveRole(player->GetID())==2);''')
+# Off-ball support: increase existing final-third runner correction
+# only for that role; existing native no-offside boundary still applies.
+edit(el,"    const float amount=std::min(correction.GetLength(),hzRole==2?5.f:4.f);",
+     "    const float amount=std::min(correction.GetLength(),hzRole==2?(HorizonAttackBalanceEnabled()?8.f:5.f):4.f);")
+# Track actual shot animation requests / selections, not only AI intentions.
+# The existing Flow selection path is unchanged.
+edit(u,"      const bool hzTimed=hzHuman && hzIsAttack(command.desiredFunctionType);",r'''      const bool hzObserveShot=HorizonAttackBalanceEnabled() &&
+        !CastPlayer()->GetExternalController() && command.desiredFunctionType==e_FunctionType_Shot &&
+        match->IsInPlay() && !match->IsInSetPiece();
+      if(hzObserveShot) HorizonAttack::note(team->GetID(),HorizonAttack::ShotAttempted);
+      const bool hzTimed=hzHuman && hzIsAttack(command.desiredFunctionType);''')
+edit(u,"      } else found = SelectAnim(command, interruptAnim, preferPassAndShot);",
+     "      } else found = SelectAnim(command, interruptAnim, preferPassAndShot);\n      if(hzObserveShot && found) HorizonAttack::note(team->GetID(),HorizonAttack::ShotSelected);")
+# Compact-game fatigue: keep relative stamina and sprint cost, reduce
+# total drain, only in short embedded matches. No career Energy change.
+pl="src/onthepitch/player/player.cpp"
+edit(pl,'#include "../gameplaytuning.hpp"','#include "../gameplaytuning.hpp"\n#include "../horizon_rhythm.hpp"')
+edit(pl,"    fatigueFactorInv -= distance * 0.00003f * (2.0f - GetStaminaStat()) * fatigueWorkload *",
+     r'''    const float hzCompactLoad=HorizonAttackBalanceEnabled() &&
+        match->GetMatchDurationFactor()<=8.01f/90.f?0.58f:1.f;
+    fatigueFactorInv -= distance * 0.00003f * (2.0f - GetStaminaStat()) * fatigueWorkload * hzCompactLoad *''')
+edit(m,r'    << ",\"feel_gameplay_v\":1"',r'''    << ",\"attack_balance_v\":1"
+    << ",\"attack_balance_active\":" << (HorizonAttackBalanceEnabled()?"true":"false")
+    << ",\"attack_metrics\":" << ([&]() {
+      std::ostringstream metrics; metrics << '[';
+      for(int t=0;t<2;++t) {
+        if(t) metrics << ',';
+        metrics << '[';
+        for(int k=0;k<HorizonAttack::Count;++k) {
+          if(k) metrics << ',';
+          metrics << HorizonAttack::counts[t][k].load(std::memory_order_relaxed);
+        }
+        metrics << ']';
+      }
+      metrics << ']'; return metrics.str();
+    })()
+    << ",\"feel_gameplay_v\":1"''')
+print("Attacking Intelligence A: carry vs pass, shot quality and animation counters, purposeful runs, compact fatigue.")
