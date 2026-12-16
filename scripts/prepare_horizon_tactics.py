@@ -802,3 +802,97 @@ edit(m,r'    << ",\"human_response_v\":1"',r'''    << ",\"human_response_v\":1"
     << ",\"team_switch_v\":1"
     << ",\"team_switch_ack\":" << hzSwitchSeen''')
 print("TEAM distance-cycle switch: independent request counter, native selection, 1500ms defensive cycle.")
+
+
+# Defensive Intelligence Lab A. Opt-in away-side experiment for touch matches.
+# Old clients, CPU studies and Original engine retain their existing behaviour.
+edit(m,"  long long teamSwitchRequest=0;",r'''  long long teamSwitchRequest=0;
+  int defenseLab=0;
+  int defenseValues[4]={65,65,0,180};''')
+edit(m,"            if(in>>request && request>=0) teamSwitchRequest=request;",r'''            if(in>>request && request>=0) {
+              teamSwitchRequest=request;
+              int enabled, intensity, radius, secondary, containment;
+              if(in>>enabled>>intensity>>radius>>secondary>>containment) {
+                defenseLab=enabled==1;
+                defenseValues[0]=std::clamp(intensity,35,100);
+                defenseValues[1]=std::clamp(radius,35,100);
+                defenseValues[2]=std::clamp(secondary,0,100);
+                defenseValues[3]=std::clamp(containment,100,300);
+              }
+            }''')
+edit(m,"bool HorizonTeamManualSwitchActive(Match* match) {",r'''bool HorizonDefenseLab(int team) {
+  return team==1 && hzTouch.mode>0 && hzTouch.evolution && hzTouch.defenseLab &&
+         std::getenv("FOOTBALL_EMBEDDED");
+}
+float HorizonDefenseValue(int k) { return k>=0 && k<4 ? hzTouch.defenseValues[k]*0.01f : 1.f; }
+bool HorizonTeamManualSwitchActive(Match* match) {''')
+edit("src/onthepitch/horizon_tactics.hpp","namespace HorizonTactics {",r'''bool HorizonDefenseLab(int team);
+float HorizonDefenseValue(int k);
+namespace HorizonTactics {''')
+# Scale only the extra zone-pressure policy, not manual pressure commands.
+edit(tc,"      if (AITactics::ShouldStartZonePressure(pressureSetting, territory, primaryDistance))",r'''      if(HorizonDefenseLab(tid)) pressureSetting*=HorizonDefenseValue(2);
+      if ((!HorizonDefenseLab(tid) || HorizonDefenseValue(2)>0.f) &&
+          AITactics::ShouldStartZonePressure(pressureSetting, territory, primaryDistance))''')
+edit(tc,"      if (teamHasPossession || match->GetActualTime_ms() > zonePressureEndTime_ms) {",r'''      if (teamHasPossession || match->GetActualTime_ms() > zonePressureEndTime_ms ||
+          (HorizonDefenseLab(team->GetID()) && HorizonDefenseValue(2)<=0.f)) {''')
+edit(tc,"  zonePressureActive = true;\n  zonePressureEndTime_ms =",r'''  if(HorizonDefenseLab(tid)) pressureSetting*=HorizonDefenseValue(2);
+  zonePressureActive = true;
+  zonePressureEndTime_ms =''')
+# Stable opposition possession only. The primary defender retains access to
+# the original tackle/interfere commands, and emergencies/loose balls unchanged.
+edit(el,"      huntDistanceThreshold *= 0.3f + GetMatch()->GetMatchDifficulty() * 0.7f;",r'''      huntDistanceThreshold *= 0.3f + GetMatch()->GetMatchDifficulty() * 0.7f;
+      if(HorizonDefenseLab(team->GetID())) huntDistanceThreshold*=HorizonDefenseValue(1);''')
+edit(el,"    const float hzBefore=inputVelocityFloat;",r'''    // Cancel overlapping optional magnets and let the ordinary role strategy
+    // recover its shape. Keep the designated primary and the explicitly
+    // assigned secondary (if enabled) distinct.
+    const bool hzSettledDefense=HorizonDefenseLab(team->GetID()) && opp &&
+      opp->HasUniquePossession() && !teamHasBestPossession &&
+      CastPlayer()->GetFormationEntry().role!=e_PlayerRole_GK &&
+      opp->GetPosition().coords[0]*team->GetSide()<28.f &&
+      player!=match->GetDesignatedPossessionPlayer();
+    const bool hzPrimary=hzSettledDefense && player==team->GetDesignatedTeamPossessionPlayer();
+    const bool hzSecondary=hzSettledDefense && !hzPrimary && HorizonDefenseValue(2)>0.f &&
+      team->GetController()->GetTeamPressurePlayer()==player &&
+      team->GetController()->GetEndApplyTeamPressure_ms()>match->GetActualTime_ms();
+    bool hzContain=false;
+    Vector3 hzContainDirection(0);
+    float hzContainSpeed=0.f;
+    if(hzSettledDefense && !hzPrimary && !hzSecondary && forceMagnet) {
+      forceMagnet=false;extraHaste=false;
+      inputDirection=rawInputDirection;
+      inputVelocityFloat=rawInputVelocityFloat;
+    }
+    if(hzPrimary) {
+      const Vector3 carrier=opp->GetPosition().Get2D();
+      const float distance=(carrier-player->GetPosition().Get2D()).GetLength();
+      const float stand=HorizonDefenseValue(3);
+      // Do not prevent a nearby player from challenging an exposed ball.
+      if(distance>stand && distance<12.f*HorizonDefenseValue(1)) {
+        const Vector3 goal(pitchHalfW*team->GetSide(),0,0);
+        const Vector3 goalward=(goal-carrier).GetNormalized(Vector3(team->GetSide(),0,0));
+        const Vector3 target=carrier+opp->GetMovement().Get2D()*0.12f+goalward*stand;
+        const Vector3 delta=target-player->GetPosition().Get2D();
+        hzContainDirection=delta.GetNormalized(inputDirection);
+        hzContainSpeed=std::clamp(delta.GetLength()*2.f,0.f,sprintVelocity*HorizonDefenseValue(0));
+        hzContain=true;
+        forceMagnet=false;extraHaste=false;
+      }
+    }
+    const float hzBefore=inputVelocityFloat;''')
+edit(el,"    _MovementCommand(commandQueue, forceMagnet, extraHaste);\n    if(HorizonMovement::enabled()",r'''    _MovementCommand(commandQueue, forceMagnet, extraHaste);
+    if(hzContain && !commandQueue.empty()) {
+      auto& movement=commandQueue.back();
+      if(movement.desiredFunctionType==e_FunctionType_Movement) {
+        movement.desiredDirection=hzContainDirection;
+        movement.desiredVelocityFloat=hzContainSpeed;
+        movement.useDesiredLookAt=true;
+        movement.desiredLookAt=opp->GetPosition().Get2D();
+      }
+    }
+    if(HorizonMovement::enabled()''')
+edit(m,r'    << ",\"team_switch_v\":1"',r'''    << ",\"team_switch_v\":1"
+    << ",\"defense_lab_v\":1"
+    << ",\"defense_lab_active\":" << (HorizonDefenseLab(1)?"true":"false")
+    << ",\"defense_lab_values\":[" << hzTouch.defenseValues[0] << ',' << hzTouch.defenseValues[1]
+       << ',' << hzTouch.defenseValues[2] << ',' << hzTouch.defenseValues[3] << ']' ''')
+print("Defensive Intelligence A: isolated away-side pressure lab, four live settings; no global difficulty or contact changes.")
