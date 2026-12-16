@@ -421,3 +421,105 @@ edit(m,r'    << ",\"action_swipe\":" << (hzSwipe?"true":"false")',r'''    << ",\
     << ",\"touch_incoming\":" << (hzIncoming?"true":"false")
     << ",\"action_prepared\":" << (hzPrepared?"true":"false")''')
 print("Prepared Anticipation & First Touch candidate; faster touch gauge and incoming action context.")
+
+
+# 1.0.102 B: distinct quick action / charged action, intentional first touch.
+# Preserve physical contact validation and all non-touch / Original paths.
+edit(hc,"  return std::clamp((ms-20.f)/float(HorizonChargeLimit(action)-20),0.f,1.f);",
+r'''  const float tap=action==e_ButtonFunction_Shot?0.42f:
+                  action==e_ButtonFunction_HighPass?0.22f:0.18f;
+  const float q=std::clamp((ms-100.f)/float(HorizonChargeLimit(action)-100),0.f,1.f);
+  return tap+(1.f-tap)*q;''')
+edit(hh,"  bool HasHorizonPreparedAction() const { return actionMode==2 && dispatchedGauge_ms>=0; }",
+r'''  bool HasHorizonPreparedAction() const { return actionMode==2 && dispatchedGauge_ms>=0; }
+  bool HasHorizonHold() const {
+    return actionMode==2 && (dispatchedGauge_ms>=0?dispatchedGauge_ms:gauge_ms)>=100;
+  }''')
+# Freeze direction and duration at input release, not the next animation query.
+edit(hc,"      // button released, stay in this actionMode until actionBufferTime_ms becomes too big\n      actionBufferTime_ms += 10;",
+r'''      // Freeze input on release, while the action awaits a legal contact.
+      if(HorizonEvolutionEnabled() && hid->GetIdentifier()=="horizon-touch" && dispatchedGauge_ms<0) {
+        dispatchedGauge_ms=gauge_ms;
+        horizonPreparedAim=currentDirection;
+        if(HorizonTouchSwipe()) horizonSwipe=true;
+      }
+      actionBufferTime_ms += 10;''')
+edit(hc,"      gauge_ms += 10;\n      gauge_ms = clamp(gauge_ms, 10,",
+r'''      if(HorizonEvolutionEnabled() && hid->GetIdentifier()=="horizon-touch" && HorizonTouchSwipe())
+        horizonSwipe=true;
+      gauge_ms += 10;
+      gauge_ms = clamp(gauge_ms, 10,''')
+edit(hc,"  if (actionMode != 2) {\n    dispatchedGauge_ms = -1;\n    horizonSwipe=false;\n  }",
+r'''  if (actionMode != 2) {
+    dispatchedGauge_ms = -1;
+    horizonSwipe=false;
+    horizonPreparedAim=Vector3(0);
+  }''')
+edit(hc,"  actionMode = 0;\n  gauge_ms = 0;\n  dispatchedGauge_ms = -1;",
+r'''  actionMode = 0;
+  gauge_ms = 0;
+  dispatchedGauge_ms = -1;
+  horizonSwipe=false;
+  horizonPreparedAim=Vector3(0);''')
+edit("src/gamedefines.hpp","  bool hzContinuous=false;","  bool hzContinuous=false;\n  bool hzAimLocked=false;")
+p=Path(hc);s=p.read_text()
+start=s.index("      } else if (actionButton == e_ButtonFunction_ShortPass) {")
+end=s.index("  } else if (actionMode == 1) {",start)
+chunk=s[start:end]
+anchor="        command.touchInfo.inputDirection = touchCharge?horizonPreparedAim:inputDirection;"
+assert chunk.count(anchor)==4
+chunk=chunk.replace(anchor,anchor+"\n        command.hzAimLocked=touchCharge;")
+anchor="        AI_GetPass(CastPlayer(), command.desiredFunctionType, command.touchInfo.inputDirection,"
+assert chunk.count(anchor)==3
+chunk=chunk.replace(anchor,"        if(touchCharge && dispatchedGauge_ms<100) command.touchInfo.autoPowerBias=1.f;\n"+anchor)
+p.write_text(s[:start]+chunk+s[end:])
+# Don't overwrite the committed aim using the joystick at ball contact.
+u="src/onthepitch/player/humanoid/humanoid.cpp"
+edit(u,"        if (CastPlayer()->GetExternalController())\n          inputDirection = CastPlayer()->GetExternalController()->GetDirection();",
+r'''        if (CastPlayer()->GetExternalController() && !currentAnim->originatingCommand.hzAimLocked)
+          inputDirection = CastPlayer()->GetExternalController()->GetDirection();''',expected=2)
+# Intentional reception first; preserve native dribble and deflection fallbacks.
+edit(hc,"    _BallControlCommand(commandQueue, idleTurnToOpponentGoal, knockOn, true,\n                        keepCurrentBodyDirection);\n\n    // trap?\n    _TrapCommand(commandQueue, idleTurnToOpponentGoal, knockOn);",
+r'''    if(hzAnticipation) _TrapCommand(commandQueue, idleTurnToOpponentGoal, knockOn);
+    _BallControlCommand(commandQueue, idleTurnToOpponentGoal, knockOn, true,
+                        keepCurrentBodyDirection);
+    if(!hzAnticipation) _TrapCommand(commandQueue, idleTurnToOpponentGoal, knockOn);''')
+# Blend towards a useful first touch only at a valid animated contact.
+hu="src/onthepitch/player/humanoid/humanoid_utils.cpp"
+edit(hu,"  return ballControl * (1.0f - ballMovementFactor) + ball->GetMovement() * ballMovementFactor;",
+r'''  Vector3 result=ballControl * (1.0f - ballMovementFactor) + ball->GetMovement() * ballMovementFactor;
+  if(HorizonEvolutionEnabled() && player->GetExternalController() &&
+      player->GetTeam()->HasHorizonCareerControl() && !player->HasPossession() &&
+      currentAnim->touchFrame>=0 &&
+      (currentAnim->functionType==e_FunctionType_Trap ||
+       currentAnim->functionType==e_FunctionType_BallControl) &&
+      !(currentAnim->originatingCommand.modifier & e_PlayerCommandModifier_KnockOn)) {
+    const auto& c=currentAnim->originatingCommand;
+    const float v=std::clamp(c.desiredVelocityFloat,0.f,sprintVelocity);
+    const bool moving=v>=idleDribbleSwitch;
+    const Vector3 dir=(moving?c.desiredDirection:player->GetBodyDirectionVec()).Get2D()
+                      .GetNormalized(player->GetBodyDirectionVec().Get2D());
+    const float skill=std::clamp(player->GetStat("technical_ballcontrol"),0.f,1.f);
+    const float incoming=(ball->GetMovement().Get2D()-player->GetMovement().Get2D()).GetLength();
+    const float hard=std::clamp((incoming-9.f)/15.f,0.f,1.f);
+    const float high=std::clamp((ball->Predict(0).coords[2]-0.35f)/1.1f,0.f,1.f);
+    const float pressure=1.f-std::clamp((player->GetClosestOpponentDistance()-0.6f)/1.6f,0.f,1.f);
+    const float weight=(0.40f+0.35f*skill)*(1.f-0.65f*hard)*(1.f-0.75f*high)*(1.f-0.5f*pressure);
+    const float lead=moving?0.85f+0.20f*v:0.65f;
+    const Vector3 target=player->GetPosition().Get2D()+dir*lead;
+    const Vector3 delta=target-ball->Predict(0).Get2D();
+    const float pace=moving?std::clamp(1.1f+0.50f*v,1.4f,5.0f):1.15f;
+    Vector3 guided=delta.GetNormalized(dir)*std::min(pace,delta.GetLength()*3.f);
+    guided.coords[2]=result.coords[2];
+    result=result*(1.f-weight)+guided*weight;
+  }
+  return result;''')
+edit(m,"  bool hzSwipe=false,hzIncoming=false,hzPrepared=false;",
+"  bool hzSwipe=false,hzIncoming=false,hzPrepared=false,hzHold=false;")
+edit(m,"        hzPrepared=hc->HasHorizonPreparedAction();",
+"        hzPrepared=hc->HasHorizonPreparedAction();\n        hzHold=hc->HasHorizonHold();")
+edit(m,r'    << ",\"action_prepared\":" << (hzPrepared?"true":"false")',
+r'''    << ",\"action_prepared\":" << (hzPrepared?"true":"false")
+    << ",\"tap_hold_v\":1"
+    << ",\"action_hold\":" << (hzHold?"true":"false")''')
+print("Tap/Hold and intentional reception candidate prepared.")
