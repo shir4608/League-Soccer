@@ -1576,10 +1576,10 @@ edit(el,"  float margin = 0.08f;\n  if (forceNoOffside)",r'''  Vector3 hzTarget(
   if (forceNoOffside)''')
 # Encourage a useful supporting pass only if its original passing odds are
 # good; existing tactical thresholds and native selection remain intact.
-edit(el,"      if (progressiveCandidate || supportCandidate) {",r'''      const int hzLink=team->GetController()->GetHorizonCollectiveRole(mates.at(i)->GetID());
+edit(el,"      if (progressiveCandidate || supportCandidate || recycle) {",r'''      const int hzLink=team->GetController()->GetHorizonCollectiveRole(mates.at(i)->GetID());
       const bool hzLinkCandidate=hzLink>=0 && mateSit.spaceRating>0.30f &&
         (mates.at(i)->GetPosition()-player->GetPosition()).GetLength()<26.f;
-      if (progressiveCandidate || supportCandidate || hzLinkCandidate) {''')
+      if (progressiveCandidate || supportCandidate || recycle || hzLinkCandidate) {''')
 edit(el,"        float totalRating = mateRating.tacticalDiffRating * tacticalDiffWeight +",r'''        if(hzLinkCandidate && mateRating.passRating>0.45f) {
           const float tempoNow=team->GetController()->GetHorizonTempo();
           mateRating.supportRating+=0.10f*HorizonFluidSupport()/100.f*
