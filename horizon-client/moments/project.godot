@@ -1,0 +1,23 @@
+config_version=5
+[application]
+config/name="Horizon"
+run/main_scene="res://foundation.tscn"
+config/version="1.0.102.25"
+config/features=PackedStringArray("4.3", "GL Compatibility")
+[autoload]
+SourcePatchManager="*res://patch_manager.gd"
+NativeMatch="*res://native_match.gd"
+FlightRecorder="*res://dev/flight_recorder.gd"
+[display]
+window/size/viewport_width=1280
+window/size/viewport_height=600
+window/stretch/mode="canvas_items"
+window/handheld/orientation=0
+[rendering]
+renderer/rendering_method="gl_compatibility"
+renderer/rendering_method.mobile="gl_compatibility"
+textures/vram_compression/import_etc2_astc=true
+environment/defaults/default_clear_color=Color(0.055,0.075,0.09,1)
+
+[horizon]
+development_tools=true
