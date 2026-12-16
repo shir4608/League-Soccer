@@ -115,7 +115,7 @@ def prepare():
 
         if (!ownGoal) {''')
     prepare_movement()
-    print("Prepared Research Runner 2.1: paired Intelligent Movement A/B")
+    print("Prepared Research Runner 2.2: Revision A/B low-speed command audit")
 
 def prepare_movement():
     # Independent candidate switch. No Android or production branch changes.
@@ -131,6 +131,10 @@ inline bool enabled() {
   const char* v=std::getenv("HZ_MOVEMENT_101");
   return HorizonEvolutionEnabled() && v && v[0]=='1';
 }
+inline bool revisionB() {
+  const char* v=std::getenv("HZ_MOVEMENT_REV_B");
+  return enabled() && v && v[0]=='1';
+}
 inline float record(int team,Intent intent,float velocity) {
   if(team>=0 && team<2) counts[team][intent].fetch_add(1,std::memory_order_relaxed);
   return velocity;
@@ -144,11 +148,31 @@ inline float unit(float v) { return std::clamp(v,0.f,1.f); }
     edit(el,'#include "../../horizon_tactics.hpp"','#include "../../horizon_tactics.hpp"\n#include "../../horizon_movement.hpp"')
     edit(eh,"  float GetLazyVelocity(float desiredVelocityFloat);",
          "  float GetLazyVelocity(float desiredVelocityFloat);\n  float GetIntentVelocity(float requested, float legacy, const Vector3& direction);")
+    edit(eh,"  float lastDesiredVelocity;","""  float lastDesiredVelocity;
+  int hzIntent=-1;
+  float hzRequested=-1.f,hzStrategy=-1.f;
+""")
+    g="src/gamedefines.hpp"
+    edit(g,"  float desiredVelocityFloat;\n\n  bool useDesiredLookAt;","""  float desiredVelocityFloat;
+  int hzMovementIntent=-1;
+  float hzRequestedVelocity=-1.f,hzStrategyVelocity=-1.f,hzPreQuantVelocity=-1.f,hzQuantVelocity=-1.f;
+  bool hzContinuous=false;
+
+  bool useDesiredLookAt;""")
+    edit(el,"void ElizaController::RequestCommand(PlayerCommandQueue& commandQueue) {",
+         """void ElizaController::RequestCommand(PlayerCommandQueue& commandQueue) {
+  hzIntent=-1; hzRequested=-1.f; hzStrategy=-1.f;""")
     edit(el,"Vector3 ElizaController::GetSupportPosition(const MentalImage* mentalImage,",r'''// A/B candidate: regulate ordinary role-strategy movement, not locomotion physics.
 float ElizaController::GetIntentVelocity(float requested,float legacy,const Vector3& direction) {
   using namespace HorizonMovement;
   if(!enabled()) return legacy;
   const int tid=team->GetID();
+  hzRequested=requested;
+  auto note=[&](HorizonMovement::Intent intent,float velocity) {
+    hzIntent=static_cast<int>(intent);
+    hzStrategy=velocity;
+    return HorizonMovement::record(tid,intent,velocity);
+  };
   const auto now=match->GetActualTime_ms();
   auto* tc=team->GetController();
   const auto ball=match->GetBall()->Predict(100).Get2D();
@@ -164,19 +188,19 @@ float ElizaController::GetIntentVelocity(float requested,float legacy,const Vect
      match->GetDesignatedPossessionPlayer()==player ||
      team->GetDesignatedTeamPossessionPlayer()==player ||
      assignedRun || assignedPress || d<8.f)
-    return record(tid,HorizonMovement::Exempt,legacy);
+    return note(HorizonMovement::Exempt,legacy);
   const float ownBallX=ball.coords[0]*team->GetSide();
   const bool goalward=direction.coords[0]*team->GetSide()>0.30f;
   const bool emergency=!attack && goalward && (ownBallX>24.f || error>13.f);
   if(emergency || (!attack && CastPlayer()->GetManMarkingID()!=-1 && d<16.f))
-    return record(tid,HorizonMovement::Recover,legacy);
+    return note(HorizonMovement::Recover,legacy);
   // Large displacement and actual attacking lanes still allow fast movement.
   const bool opportunity=attack && tc->GetHorizonOpportunity()>0.38f &&
       direction.coords[0]*-team->GetSide()>0.30f && d<28.f && error>5.f;
   if(opportunity && error>8.f)
-    return record(tid,HorizonMovement::Sprint,legacy);
+    return note(HorizonMovement::Sprint,legacy);
   if(error>13.f)
-    return record(tid,HorizonMovement::Run,legacy);
+    return note(HorizonMovement::Run,legacy);
   const int preset=HorizonTeamPreset(tid);
   const float press=preset>=0?HorizonTeamOrder(tid,HorizonTactics::Pressing)/4.f:0.5f;
   // A compact low block should reposition rather than chase. Do not suppress
@@ -185,14 +209,15 @@ float ElizaController::GetIntentVelocity(float requested,float legacy,const Vect
   const float holdRadius=0.40f+0.65f*calm;
   const float walkRadius=2.2f+2.6f*calm+(!attack?0.8f*(1.f-press):0.f);
   if(error<holdRadius)
-    return record(tid,HorizonMovement::Hold,std::min(legacy,idleVelocity));
+    return note(HorizonMovement::Hold,std::min(legacy,idleVelocity));
+  const float calmSpeed=revisionB()?1.90f:walkVelocity;
   if(error<walkRadius && !opportunity)
-    return record(tid,HorizonMovement::Walk,std::min(legacy,walkVelocity));
+    return note(HorizonMovement::Walk,std::min(legacy,calmSpeed));
   // Smoothly restore normal speed with position error; avoid a global speed cap.
   const float urgency=unit((error-walkRadius)/std::max(1.f,13.f-walkRadius));
-  const float cap=walkVelocity+(sprintVelocity-walkVelocity)*urgency;
-  if(opportunity) return record(tid,HorizonMovement::Run,legacy);
-  return record(tid,HorizonMovement::Support,std::min(legacy,cap));
+  const float cap=calmSpeed+(sprintVelocity-calmSpeed)*urgency;
+  if(opportunity) return note(HorizonMovement::Run,legacy);
+  return note(HorizonMovement::Support,std::min(legacy,cap));
 }
 
 Vector3 ElizaController::GetSupportPosition(const MentalImage* mentalImage,''')
@@ -213,9 +238,37 @@ Vector3 ElizaController::GetSupportPosition(const MentalImage* mentalImage,''')
           const bool danger=opp->GetPosition().coords[0]*team->GetSide()>28.f;
           huntingPlayersNum=danger?3:(press>=3?2:1);
         }''')
+    # Only ordinary role-strategy motion bypasses controller quantization.
+    # The 1.90 m/s target is deliberately above the engine's 1.8 idle
+    # boundary, allowing the existing low-speed locomotion family to be used.
+    edit(el,"    inputVelocityFloat = RangeVelocity(inputVelocityFloat);  // emulate controller quantization\n\n    _MovementCommand(commandQueue, forceMagnet, extraHaste);",
+         r'''    const float hzBefore=inputVelocityFloat;
+    const float hzQuant=RangeVelocity(inputVelocityFloat);
+    const bool hzOrdinary=HorizonMovement::enabled() && hzIntent>=0 &&
+      (hzIntent==HorizonMovement::Hold || hzIntent==HorizonMovement::Walk ||
+       hzIntent==HorizonMovement::Support) && !forceMagnet && !extraHaste &&
+      !CastPlayer()->HasPossession() && !CastPlayer()->GetExternalController() &&
+      match->GetDesignatedPossessionPlayer()!=player &&
+      team->GetDesignatedTeamPossessionPlayer()!=player;
+    const bool hzContinuous=HorizonMovement::revisionB() && hzOrdinary &&
+      hzIntent!=HorizonMovement::Hold && hzBefore>=idleDribbleSwitch && hzBefore<dribbleVelocity;
+    inputVelocityFloat=hzContinuous?hzBefore:hzQuant;
+    _MovementCommand(commandQueue, forceMagnet, extraHaste);
+    if(HorizonMovement::enabled() && hzIntent>=0 && !commandQueue.empty()) {
+      auto& c=commandQueue.back();
+      if(c.desiredFunctionType==e_FunctionType_Movement) {
+        c.hzMovementIntent=hzIntent;
+        c.hzRequestedVelocity=hzRequested;
+        c.hzStrategyVelocity=hzStrategy;
+        c.hzPreQuantVelocity=hzBefore;
+        c.hzQuantVelocity=hzQuant;
+        c.hzContinuous=hzContinuous;
+      }
+    }''')
     m="src/onthepitch/match.cpp"
     edit(m,'#include "horizon_tactics.hpp"','#include "horizon_tactics.hpp"\n#include "horizon_movement.hpp"')
     edit(m,r'    << ",\"controls_v\":1"',r'''    << ",\"movement_101\":" << (HorizonMovement::enabled()?"true":"false")
+    << ",\"movement_revision_b\":" << (HorizonMovement::revisionB()?"true":"false")
     << ",\"controls_v\":1"''')
     edit(m,r'  o << "],\"research_stats\":[";',r'''  o << "],\"movement_intents\":[";
   for(int t=0;t<2;++t) {
@@ -228,17 +281,32 @@ Vector3 ElizaController::GetSupportPosition(const MentalImage* mentalImage,''')
     o << ']';
   }
   o << "],\"research_stats\":[";''')
+    # Trace the command ACTUALLY selected by locomotion, not just a requested
+    # strategy or counter. No alteration of the animation data or root physics.
+    edit(m,r'        << ",\"has_ball\":" << (p->HasUniquePossession()?"true":"false");',
+         r'''        << ",\"has_ball\":" << (p->HasUniquePossession()?"true":"false");
+      if (const Anim* a=p->GetCurrentAnim()) {
+        const auto& cmd=a->originatingCommand;
+        if (a->functionType==e_FunctionType_Movement && cmd.hzMovementIntent>=0 && a->anim) {
+          o << ",\"intent_trace\":[" << cmd.hzMovementIntent
+            << ',' << cmd.hzRequestedVelocity << ',' << cmd.hzStrategyVelocity
+            << ',' << cmd.hzPreQuantVelocity << ',' << cmd.hzQuantVelocity
+            << ',' << cmd.desiredVelocityFloat << ',' << a->anim->GetOutgoingVelocity()
+            << ',' << a->outgoingMovement.GetLength() << ',' << (cmd.hzContinuous?1:0) << ']';
+        }
+      }''')
 
 PAIRS=[((-1,-1),4101),((-1,-1),4102),((-1,-1),4103),((2,10),4201),((10,2),4201)]
-CASES=[(True,pair,seed,movement) for movement in (False,True) for pair,seed in PAIRS]
+CASES=[(True,pair,seed,revision_b) for revision_b in (False,True) for pair,seed in PAIRS]
 NAMES=["Balanced","Wing Play","Gegenpress","Tiki-Taka","Vertical Tiki-Taka","Control Possession","Route One","Fluid Counter Attack","Direct Counter Attack","Catenaccio","Park the Bus"]
 def mean(v): return round(statistics.fmean(v),4) if v else None
-def analyse(directory,pair,evolution,seed,movement):
+def analyse(directory,pair,evolution,seed,revision_b):
     path=directory/"frames.jsonl"
     rows=0; live=0; mismatch=0; last=None; valid=0
     metrics=[{},{}]
     unique_frames=0; last_sim=None; phase_seconds=[0.0,0.0,0.0]; observed_seconds=0.0
     malformed=0
+    traces=[{},{}]
     def add(t,k,v):
         if math.isfinite(v): metrics[t].setdefault(k,[]).append(v)
     for line in path.open() if path.exists() else ():
@@ -246,7 +314,7 @@ def analyse(directory,pair,evolution,seed,movement):
         except (ValueError,UnicodeError):
             malformed+=1; continue
         rows+=1; last=f
-        if bool(f.get("evolution_active"))!=evolution or f.get("tactic_presets")!=list(pair) or f.get("movement_101") is not movement:
+        if bool(f.get("evolution_active"))!=evolution or f.get("tactic_presets")!=list(pair) or f.get("movement_101") is not True or f.get("movement_revision_b") is not revision_b:
             mismatch+=1; continue
         valid+=1
         now=f["sim_ms"]
@@ -317,6 +385,15 @@ def analyse(directory,pair,evolution,seed,movement):
                 add(t,"walking_fraction",float(0.3<=v<2)); add(t,"running_fraction",float(2<=v<6))
                 add(t,"sprint_speed_fraction",float(v>=6))
                 if "fatigue_factor_inv" in q: add(t,"fatigue_factor_inv",q["fatigue_factor_inv"])
+                trace=q.get("intent_trace")
+                if isinstance(trace,list) and len(trace)==9:
+                    intent=int(trace[0])
+                    if 0<=intent<7:
+                        rec=traces[t].setdefault(intent,{"n":0,"sums":[0.0]*9,"actual_under_2":0})
+                        rec["n"]+=1
+                        rec["actual_under_2"]+=int(v<2)
+                        for k,x in enumerate([*trace[1:],v]):
+                            rec["sums"][k]+=x
                 if not q.get("gk"):
                     add(t,"outfield_speed_mps",v)
                     add(t,"outfield_running_or_faster",float(v>=2))
@@ -361,7 +438,12 @@ def analyse(directory,pair,evolution,seed,movement):
             at["counter_deltas"]={k:at[k]-ft[c] for k,c in (("pass","passes"),("shot","shots"),("linear_target","shots_on_target"),("goal","goals"))}
     intents=last.get("movement_intents",[]) if last else []
     intent_names=["hold","walk","support","run","sprint","recover","exempt"]
-    result={"runner_version":"2.1","evolution":evolution,"seed":seed,"movement_101":movement,
+    trace_keys=["requested_mps","strategy_mps","pre_quant_mps","legacy_quant_mps","final_command_mps","clip_outgoing_mps","physics_outgoing_mps","continuous_fraction","actual_mps"]
+    trace_summary=[{intent_names[i]:{"samples":r["n"],"actual_under_2_fraction":round(r["actual_under_2"]/r["n"],4),
+                      **{k:round(x/r["n"],4) for k,x in zip(trace_keys,r["sums"])}}
+                    for i,r in team.items()} for team in traces]
+    result={"runner_version":"2.2","evolution":evolution,"seed":seed,"movement_101":True,"movement_revision_b":revision_b,
+            "movement_chain":trace_summary,
             "movement_intents":[dict(zip(intent_names,t)) for t in intents],
             "presets":list(pair),"names":[NAMES[x] if x>=0 else "Native baseline" for x in pair],"frames":rows,"verified_frames":valid,
             "unverified_frames":mismatch,"malformed_frames":malformed,"live_frames":live,"final":final,
@@ -370,7 +452,7 @@ def analyse(directory,pair,evolution,seed,movement):
             "last_match_ms":last.get("match_ms") if last else None,
             "team_means":[{k:mean(v) for k,v in d.items()} for d in metrics],
             "definitions":{"speed_bins_mps":[0.3,2,6],"defensive_depth":"four deepest after excluding deepest player; role proxy, not exact defensive line","duration":"15 minute active simulation scaled to 90 minute match clock","possession":"single HasUniquePossession player; excludes contested and free ball frames","pressing":"defending players near or moving toward ball, not intent","passing_lanes":"geometric proxy, opponents within 1.5m of line; not actual interception prediction","shots_on_target":"legacy linear projection; contact and goal events audited separately","seeds":"paired initial seeds, scheduling may diverge"}}
-    result["ok"]=bool(final and final["match_ms"]>=5400000 and live>=100 and valid>=rows*0.98 and len(intents)==2 and (sum(map(sum,intents))>0 if movement else sum(map(sum,intents))==0))
+    result["ok"]=bool(final and final["match_ms"]>=5400000 and live>=100 and valid>=rows*0.98 and len(intents)==2 and sum(map(sum,intents))>0 and all(t for t in traces))
     (directory/"report.json").write_text(json.dumps(result,indent=2))
     if path.exists():
         with path.open("rb") as a,gzip.open(directory/"frames.jsonl.gz","wb",compresslevel=5) as b:
@@ -379,7 +461,7 @@ def analyse(directory,pair,evolution,seed,movement):
     return result
 
 def run_case(index,build,out):
-    evolution,pair,seed,movement=CASES[index]
+    evolution,pair,seed,revision_b=CASES[index]
     directory=(out/f"match-{index+1:02}").resolve(); directory.mkdir(parents=True,exist_ok=True)
     # CPU mode 0; original toggle or Evolution; real parser for tactics.
     (directory/"horizon_touch.txt").write_text(f"1 0 0 0 0 {int(evolution)} 0 0.75 {pair[0]} {pair[1]}\n")
@@ -393,7 +475,7 @@ def run_case(index,build,out):
             if src.is_dir(): shutil.copytree(src,dst)
             else: shutil.copy2(src,dst)
         else: dst.symlink_to(src,target_is_directory=True)
-    env=dict(os.environ,HZ_RESEARCH_DIR=str(directory),HZ_RESEARCH_SEED=str(seed),HZ_MOVEMENT_101=str(int(movement)),SDL_VIDEODRIVER="dummy",SDL_AUDIODRIVER="dummy",ALSOFT_DRIVERS="null")
+    env=dict(os.environ,HZ_RESEARCH_DIR=str(directory),HZ_RESEARCH_SEED=str(seed),HZ_MOVEMENT_101="1",HZ_MOVEMENT_REV_B=str(int(revision_b)),SDL_VIDEODRIVER="dummy",SDL_AUDIODRIVER="dummy",ALSOFT_DRIVERS="null")
     with (directory/"engine.log").open("w") as log:
         p=subprocess.Popen([str(build/"main")],cwd=directory,env=env,stdout=log,stderr=subprocess.STDOUT)
         deadline=time.monotonic()+2400
@@ -406,7 +488,7 @@ def run_case(index,build,out):
                 p.terminate()
                 try: p.wait(timeout=10)
                 except subprocess.TimeoutExpired: p.kill(); p.wait()
-    r=analyse(directory,pair,evolution,seed,movement)
+    r=analyse(directory,pair,evolution,seed,revision_b)
     for name in ("media","locale","data","databases","football.config"):
         dst=directory/name
         if dst.is_symlink() or dst.is_file(): dst.unlink()
