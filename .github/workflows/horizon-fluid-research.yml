@@ -1,0 +1,38 @@
+name: Horizon Fluid III Research Pilot
+on:
+  push:
+    branches: [horizon-fluid-research]
+    paths:
+      - '.github/workflows/horizon-fluid-research.yml'
+      - 'scripts/horizon_fluid_research.py'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  research:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 100
+    strategy:
+      fail-fast: false
+      matrix:
+        case: [0, 1, 2]
+    steps:
+      - uses: actions/checkout@v4
+      - name: Dependencies
+        run: bash scripts/setup_linux_deps.sh
+      - name: Prepare exact Build 24 gameplay with CPU research instrumentation
+        run: |
+          python3 -m py_compile scripts/horizon_fluid_research.py
+          python3 scripts/horizon_fluid_research.py prepare
+      - name: Build Linux simulation
+        run: |
+          cmake -S . -B build-research -G Ninja -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=OFF
+          cmake --build build-research --parallel 2
+      - name: Paired full matches
+        run: python3 scripts/horizon_fluid_research.py run --case ${{ matrix.case }}
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: Fluid-research-pair-${{ matrix.case }}
+          path: research-output/
+          if-no-files-found: warn
