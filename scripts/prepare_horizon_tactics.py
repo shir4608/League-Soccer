@@ -545,3 +545,66 @@ edit(m,'  o << "]}";',r'''  o << "],\"officials\":[";
     << ",\"shot_count\":" << md->GetShots(0)+md->GetShots(1)
     << '}';''')
 print("Living Match: official positions and authoritative contact counters prepared.")
+
+# Footballer Control 2.0 / phase 1: human career short ground passes only.
+# Keep native contact, incoming momentum, animations and all AI commands.
+edit("src/gamedefines.hpp","  bool hzAimLocked=false;","  bool hzAimLocked=false;\n  float hzGroundPassCharge=-1.f;")
+edit(hc,"static int HorizonChargeLimit(e_ButtonFunction action) {",r'''static float HorizonGroundPassCharge(int ms) {
+  return std::clamp((ms-100.f)/400.f,0.f,1.f);
+}
+static float HorizonGroundPassInput(float charge) {
+  return (5.f+40.f*std::pow(charge,1.2f))/60.f;
+}
+static int HorizonChargeLimit(e_ButtonFunction action) {''')
+# Allow 500ms for the normal ground pass; keep the old swipe curve.
+edit(hc,"  return 300;\n}\nstatic float HorizonFastGauge","  return 500;\n}\nstatic float HorizonFastGauge")
+p=Path(hc);s=p.read_text()
+start=s.index("      } else if (actionButton == e_ButtonFunction_ShortPass) {")
+end=s.index("      } else if (actionButton == e_ButtonFunction_LongPass) {",start)
+chunk=s[start:end]
+a="        if(touchCharge && dispatchedGauge_ms<100) command.touchInfo.autoPowerBias=1.f;"
+assert chunk.count(a)==1
+chunk=chunk.replace(a,r'''        if(touchCharge && !through && team->HasHorizonCareerControl()) {
+          const float q=HorizonGroundPassCharge(dispatchedGauge_ms);
+          command.hzGroundPassCharge=q;
+          command.touchInfo.inputPower=HorizonGroundPassInput(q);
+          // Preserve useful direction help, not automatic power on a soft pass.
+          command.touchInfo.autoPowerBias=0.38f-0.20f*q;
+          if(command.touchInfo.inputDirection.GetLength()<0.001f)
+            command.touchInfo.inputDirection=player->GetDirectionVec();
+        } else if(through) {
+          const float q=0.18f+0.82f*std::clamp((dispatchedGauge_ms-100.f)/200.f,0.f,1.f);
+          command.touchInfo.inputPower=clamp(pow(q,0.65f),0.01f,1.f);
+          if(dispatchedGauge_ms<100) command.touchInfo.autoPowerBias=1.f;
+        } else if(touchCharge && dispatchedGauge_ms<100) command.touchInfo.autoPowerBias=1.f;''')
+p.write_text(s[:start]+chunk+s[end:])
+edit(hc,"    if(actionButton==e_ButtonFunction_ShortPass) return clamp(pow(q,horizonSwipe?0.65f:0.7f),0.01f,1.f);",r'''    if(actionButton==e_ButtonFunction_ShortPass) {
+      if(horizonSwipe) {
+        const float oldQ=0.18f+0.82f*std::clamp((shownGauge_ms-100.f)/200.f,0.f,1.f);
+        return clamp(pow(oldQ,0.65f),0.01f,1.f);
+      }
+      if(player && CastPlayer()->GetTeam()->HasHorizonCareerControl())
+        return 0.08f+0.92f*HorizonGroundPassCharge(shownGauge_ms);
+      return clamp(pow(q,0.7f),0.01f,1.f);
+    }''')
+# At physical contact only. No changes to ball friction, CPU passing,
+# set-piece kickoff forced target, lob, through ball or shots.
+edit(u,"        Vector3 touchVec = ballDirection * 36 * (ballPower + 0.3f);",r'''        const float hzPassCharge=currentAnim->originatingCommand.hzGroundPassCharge;
+        const bool hzGround=hzPassCharge>=0.f && currentAnim->functionType==e_FunctionType_ShortPass &&
+            CastPlayer()->GetExternalController() && team->HasHorizonCareerControl();
+        Vector3 touchVec = hzGround?ballDirection*(4.5f+30.f*ballPower):
+                                    ballDirection*36*(ballPower+0.3f);''')
+edit(u,"        touchVec = touchVec * (1.0f - bumpyRideBias) + currentBallVec * bumpyRideBias;\n        if (player->GetDebug() && bumpyRideBias > 0.01f)\n          printf(\"bumpyridebias (pass): %f\\n\", bumpyRideBias);",r'''        if(hzGround) {
+          const float maxSpeed=10.5f+21.5f*hzPassCharge;
+          const float requested=touchVec.GetLength();
+          if(requested>maxSpeed) touchVec*=maxSpeed/requested;
+          printf("[horizon ground pass] charge=%.3f input=%.3f power=%.3f pre=%.3f capped=%.3f limit=%.3f\n",
+                 hzPassCharge,currentAnim->originatingCommand.touchInfo.inputPower,ballPower,
+                 requested,touchVec.GetLength(),maxSpeed);
+        }
+        touchVec = touchVec * (1.0f - bumpyRideBias) + currentBallVec * bumpyRideBias;
+        if (player->GetDebug() && bumpyRideBias > 0.01f)
+          printf("bumpyridebias (pass): %f\n", bumpyRideBias);''')
+edit(m,r'    << ",\"tap_hold_v\":1"',r'''    << ",\"tap_hold_v\":1"
+    << ",\"ground_pass_v\":1"''')
+print("Footballer Control phase 1: bounded career ground-pass charge, separated assistance, contact telemetry.")
