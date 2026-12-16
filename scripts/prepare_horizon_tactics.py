@@ -1128,7 +1128,7 @@ edit(hc,"  hzResponseReleased=hzResponseQueued=false;\n  hzPressMs=hzReleaseMs=h
   hzFluidReceiver=-2; hzFluidCross=false; hzFluidSolveUs=0; hzFluidDirection=Vector3(0);
   actionButton''')
 # Extend the measured response path from locked player mode to team touch.
-edit(hc,'team->HasHorizonCareerControl() && !match->IsInSetPiece()', '(team->HasHorizonCareerControl() || HorizonFluidEnabled()) && !match->IsInSetPiece()',expected=3)
+edit(hc,'team->HasHorizonCareerControl() && !match->IsInSetPiece()', '(team->HasHorizonCareerControl() || HorizonFluidEnabled()) && !match->IsInSetPiece()',expected=6)
 # Keep imminent one-touch requests alive, but expire stale fluid requests.
 edit(hc,"(actionBufferTime_ms > 2000 ||",r'''(actionBufferTime_ms > ((HorizonFluidEnabled() && !hzAnticipation &&
          !CastPlayer()->TouchPending()) ? HorizonFluidBuffer() : 2000) ||''')
