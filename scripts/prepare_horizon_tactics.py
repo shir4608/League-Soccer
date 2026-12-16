@@ -927,7 +927,8 @@ void HorizonPlaygroundTick(Match* match) {
   if(hzPlayMatch!=match) {
     hzPlayMatch=match; hzPlayMode=0; hzPlayAck=-1; hzPlaySaved.clear();
   }
-  const int requested=hzTouch.mode==1 ? hzTouch.playgroundMode : 0;
+  // Emergency isolation: keep the wire format for Fluid, but prohibit drill entry until the native lifecycle is validated.
+  const int requested=0;
   if(requested==0) {
     if(hzPlayMode) {
       hzPlayMode=0;
