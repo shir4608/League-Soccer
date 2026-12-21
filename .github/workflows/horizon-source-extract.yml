@@ -1,0 +1,28 @@
+name: Horizon gameplay source extract
+on:
+  push:
+    branches: [horizon-controls-100]
+    paths: ['.github/workflows/horizon-source-extract.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  extract:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          lfs: false
+      - name: Collect source only
+        run: |
+          mkdir -p /tmp/horizon-source
+          git ls-files | grep -Ei '\.(gd|gdshader|tscn|godot|cpp|hpp|h|cs)$' > /tmp/source-list.txt
+          while IFS= read -r f; do
+            cp --parents "$f" /tmp/horizon-source/
+          done < /tmp/source-list.txt
+          cp /tmp/source-list.txt /tmp/horizon-source/
+          grep -inE 'camera|joystick|finesse|through_lob' /tmp/source-list.txt || true
+      - uses: actions/upload-artifact@v4
+        with:
+          name: horizon-gameplay-source
+          path: /tmp/horizon-source
