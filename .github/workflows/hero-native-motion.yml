@@ -13,7 +13,6 @@ jobs:
     env:
       BASE_SHA: 6db18d026c8a6816a43dc25a0fc4929aa6221a47d6cbdc39809d5414dd271c62
       GODOT_VERSION: '4.8'
-      XDG_DATA_HOME: ${{ runner.temp }}/hero-userdata
     steps:
       - uses: actions/checkout@v4
       - uses: actions/cache@v4
@@ -49,11 +48,13 @@ jobs:
       - name: Import and verify patch install and rollback
         run: |
           set -euo pipefail
+          export XDG_DATA_HOME="$RUNNER_TEMP/hero-userdata"
           .ci-cache/godot --headless --editor --path "$RUNNER_TEMP/hero" --import > reports/import.log 2>&1
           .ci-cache/godot --headless --path "$RUNNER_TEMP/hero" --script "$PWD/hero-ci/scripts/transaction.gd" -- "$PWD/dist/HERO-0.0.24-Native-Motion-Reconstruction-Patch.zip" | tee reports/transaction.log
       - name: Consolidated regression
         run: |
           set -euo pipefail
+          export XDG_DATA_HOME="$RUNNER_TEMP/hero-userdata"
           cp -a hero-ci/overlay/. "$RUNNER_TEMP/hero/"
           .ci-cache/godot --headless --editor --path "$RUNNER_TEMP/hero" --import > reports/import-patched.log 2>&1
           for test in native_motion_smoke flick_smoke human_motion_smoke attack_mind_smoke living_season; do
