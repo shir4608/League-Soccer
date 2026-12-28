@@ -1,0 +1,13 @@
+{
+  "format": "horizon-source-patch-1",
+  "project": "horizon",
+  "base_version": "1.0.102.45",
+  "target_version": "1.0.103",
+  "files": {
+    "foundation.gd": "97e8cddcbb720851bff9481c2ee127c6cd747d49a78db76e464a6551e3bdf31c",
+    "living_board/README.txt": "43a9ef1db1d9060187858b517c52da52b9e902915c2facaeeede51bcc28e6fa5",
+    "living_board/board_lab.gd": "c80117e5306fd75ff6e5cf8b78fac8651fcdecca436b8bc7ba51b557241cea65",
+    "living_board/board_rules.gd": "81906cdbdea3fe85a17752f1df6d13dde21e9c10cd04ce6d9ede28d340d61720"
+  },
+  "delete": []
+}
