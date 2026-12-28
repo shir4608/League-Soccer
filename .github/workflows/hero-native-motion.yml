@@ -1,0 +1,74 @@
+name: HERO Native Motion CI
+on:
+  push:
+    branches: [hero-native-motion-024]
+    paths: ['hero-ci/**', '.github/workflows/hero-native-motion.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      BASE_SHA: 6db18d026c8a6816a43dc25a0fc4929aa6221a47d6cbdc39809d5414dd271c62
+      GODOT_VERSION: '4.8'
+      XDG_DATA_HOME: ${{ runner.temp }}/hero-userdata
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/cache@v4
+        with:
+          path: |
+            .ci-cache/godot
+            .ci-cache/HERO-0.0.23-CI-Baseline.zip
+          key: hero-godot-4.8-${{ env.BASE_SHA }}
+      - name: Recover locked baseline and Godot
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          mkdir -p .ci-cache
+          if [ ! -f .ci-cache/HERO-0.0.23-CI-Baseline.zip ]; then
+            gh release download hero-ci-base-023 --repo "${GITHUB_REPOSITORY}" --pattern HERO-0.0.23-CI-Baseline.zip --dir .ci-cache
+          fi
+          echo "$BASE_SHA  .ci-cache/HERO-0.0.23-CI-Baseline.zip" | sha256sum -c
+          if [ ! -x .ci-cache/godot ]; then
+            curl --fail --location --retry 3 "https://github.com/godotengine/godot/releases/download/4.8-stable/Godot_v4.8-stable_linux.x86_64.zip" -o "$RUNNER_TEMP/godot.zip"
+            unzip -q "$RUNNER_TEMP/godot.zip" -d .ci-cache
+            mv .ci-cache/Godot_v4.8-stable_linux.x86_64 .ci-cache/godot
+            chmod +x .ci-cache/godot
+          fi
+          .ci-cache/godot --version | grep '^4\.8\.stable'
+          mkdir -p "$RUNNER_TEMP/hero" reports dist
+          unzip -q .ci-cache/HERO-0.0.23-CI-Baseline.zip -d "$RUNNER_TEMP/hero"
+      - name: Audit native source and package
+        run: |
+          set -euo pipefail
+          python hero-ci/scripts/extract.py . "$RUNNER_TEMP/hero" hero-ci/overlay/hero/native_motion_data.json | tee reports/native-source.json
+          python hero-ci/scripts/build.py package "$RUNNER_TEMP/hero" hero-ci/overlay dist/HERO-0.0.24-Native-Motion-Reconstruction-Patch.zip | tee reports/package.json
+      - name: Import and verify patch install and rollback
+        run: |
+          set -euo pipefail
+          .ci-cache/godot --headless --editor --path "$RUNNER_TEMP/hero" --import > reports/import.log 2>&1
+          .ci-cache/godot --headless --path "$RUNNER_TEMP/hero" --script "$PWD/hero-ci/scripts/transaction.gd" -- "$PWD/dist/HERO-0.0.24-Native-Motion-Reconstruction-Patch.zip" | tee reports/transaction.log
+      - name: Consolidated regression
+        run: |
+          set -euo pipefail
+          cp -a hero-ci/overlay/. "$RUNNER_TEMP/hero/"
+          .ci-cache/godot --headless --editor --path "$RUNNER_TEMP/hero" --import > reports/import-patched.log 2>&1
+          for test in native_motion_smoke flick_smoke human_motion_smoke attack_mind_smoke living_season; do
+            timeout 120 .ci-cache/godot --headless --path "$RUNNER_TEMP/hero" --script "res://tests/$test.gd" > "reports/$test.log" 2>&1
+            printf '%s: PASS\n' "$test" >> "$GITHUB_STEP_SUMMARY"
+          done
+      - uses: actions/upload-artifact@v4
+        with:
+          name: HERO-0.0.24-source-patch
+          path: dist/*.zip
+          if-no-files-found: error
+          retention-days: 15
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: HERO-CI-reports
+          path: reports/
+          retention-days: 15
